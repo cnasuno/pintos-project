@@ -36,7 +36,11 @@ process_execute (const char *file_name)
   fn_copy = palloc_get_page (0);
   if (fn_copy == NULL)
     return TID_ERROR;
-  strlcpy (fn_copy, file_name, PGSIZE);
+  if (strlcpy (fn_copy, file_name, PGSIZE) >= PGSIZE)
+    {
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
 
   /* Create a new thread to execute FILE_NAME. */
   tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
@@ -196,6 +200,7 @@ struct Elf32_Phdr
 #define PF_R 4          /* Readable. */
 
 static bool setup_stack (void **esp);
+static bool setup_arguments (char *file_name, char *save_ptr, void **esp);
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
@@ -205,12 +210,15 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
    Stores the executable's entry point into *EIP
    and its initial stack pointer into *ESP.
    Returns true if successful, false otherwise. */
+
 bool
-load (const char *file_name, void (**eip) (void), void **esp) 
+load (const char *cmdline, void (**eip) (void), void **esp)
 {
   struct thread *t = thread_current ();
   struct Elf32_Ehdr ehdr;
   struct file *file = NULL;
+  char *cmdline_copy = NULL;
+  char *file_name, *save_ptr;
   off_t file_ofs;
   bool success = false;
   int i;
@@ -220,6 +228,16 @@ load (const char *file_name, void (**eip) (void), void **esp)
   if (t->pagedir == NULL) 
     goto done;
   process_activate ();
+
+  /* 실행 파일 이름 파싱, 나머지 인자 보관 */
+  cmdline_copy = palloc_get_page (0);
+  if (cmdline_copy == NULL)
+    goto done;
+  if (strlcpy (cmdline_copy, cmdline, PGSIZE) >= PGSIZE)
+    goto done;
+  file_name = strtok_r (cmdline_copy, " ", &save_ptr);
+  if (file_name == NULL)
+    goto done;
 
   /* Open executable file. */
   file = filesys_open (file_name);
@@ -304,6 +322,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
   /* Set up stack. */
   if (!setup_stack (esp))
     goto done;
+  if (!setup_arguments (file_name, save_ptr, esp))
+    goto done;
 
   /* Start address. */
   *eip = (void (*) (void)) ehdr.e_entry;
@@ -313,6 +333,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
  done:
   /* We arrive here whether the load is successful or not. */
   file_close (file);
+  if (cmdline_copy != NULL)
+    palloc_free_page (cmdline_copy);
   return success;
 }
 
@@ -441,6 +463,77 @@ setup_stack (void **esp)
       else
         palloc_free_page (kpage);
     }
+  return success;
+}
+
+/* setup_stack이 할당한 페이지에 초기 인자 추가
+   FILE_NAME: 첫 번째 토큰
+   SAVE_PTR: 나머지 명령줄 내용 유지
+   임시 배열-커널 토큰 주소->argv에 저장될 사용자 스택 주소 저장 */
+static bool
+setup_arguments (char *file_name, char *save_ptr, void **esp)
+{
+  char **argv;
+  char *token;
+  uint8_t *sp = *esp;
+  char **user_argv;
+  size_t string_bytes = 0;
+  size_t padding;
+  int argc = 0;
+  int i;
+  bool success = false;
+
+  argv = palloc_get_page (0);
+  if (argv == NULL)
+    return false;
+
+  for (token = file_name; token != NULL;
+       token = strtok_r (NULL, " ", &save_ptr))
+    {
+      if ((size_t) argc == PGSIZE / sizeof *argv)
+        goto done;
+      argv[argc++] = token;
+      string_bytes += strlen (token) + 1;
+    }
+
+
+  if (ROUND_UP (string_bytes, sizeof (uint32_t))
+      + (argc + 4) * sizeof (uint32_t) > PGSIZE)
+    goto done;
+
+  for (i = argc - 1; i >= 0; i--)
+    {
+      size_t length = strlen (argv[i]) + 1;
+      sp -= length;
+      memcpy (sp, argv[i], length);
+      argv[i] = (char *) sp;
+    }
+
+  padding = (uintptr_t) sp % sizeof (uint32_t);
+  sp -= padding;
+  memset (sp, 0, padding);
+
+  sp -= sizeof (char *);
+  *(char **) sp = NULL;
+  for (i = argc - 1; i >= 0; i--)
+    {
+      sp -= sizeof (char *);
+      *(char **) sp = argv[i];
+    }
+
+  user_argv = (char **) sp;
+  sp -= sizeof (char **);
+  *(char ***) sp = user_argv;
+  sp -= sizeof (int);
+  *(int *) sp = argc;
+  sp -= sizeof (void *);
+  *(void **) sp = NULL;
+
+  *esp = sp;
+  success = true;
+
+ done:
+  palloc_free_page (argv);
   return success;
 }
 
