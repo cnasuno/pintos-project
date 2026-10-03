@@ -1,6 +1,7 @@
 #include "userprog/process.h"
 #include <debug.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <round.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,13 @@
 #include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+
+struct fd_entry
+  {
+    int fd;
+    struct file *file;
+    struct list_elem elem;
+  };
 
 //부모, 자식 각각 thread lifetime이랑 무관한 reference 소유
 //부모-elem 접근, 자식-semaphore로 결과 게시
@@ -45,6 +53,86 @@ struct process_start_info
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
 static void child_status_release (struct child_status *);
+static struct fd_entry *find_fd (int fd);
+
+//현재 프로세스의 fd 반환
+//if reserved, negative, closed, unknown-NULL 반환
+static struct fd_entry *
+find_fd (int fd)
+{
+  struct list *files = &thread_current ()->open_files;
+  struct list_elem *e;
+
+  if (fd < 2)
+    return NULL;
+  for (e = list_begin (files); e != list_end (files); e = list_next (e))
+    {
+      struct fd_entry *entry = list_entry (e, struct fd_entry, elem);
+
+      if (entry->fd == fd)
+        return entry;
+    }
+  return NULL;
+}
+
+//독립적으로 열린 file 등록
+//if 실패-caller가 소유권 유지, file close
+int
+process_fd_install (struct file *file)
+{
+  struct thread *cur = thread_current ();
+  struct fd_entry *entry;
+
+  if (file == NULL || cur->next_fd == INT_MAX)
+    return -1;
+  entry = malloc (sizeof *entry);
+  if (entry == NULL)
+    return -1;
+
+  entry->fd = cur->next_fd++;
+  entry->file = file;
+  list_push_back (&cur->open_files, &entry->elem);
+  return entry->fd;
+}
+
+
+struct file *
+process_fd_lookup (int fd)
+{
+  struct fd_entry *entry = find_fd (fd);
+
+  return entry != NULL ? entry->file : NULL;
+}
+
+//fd 닫고 해제
+bool
+process_fd_close (int fd)
+{
+  struct fd_entry *entry = find_fd (fd);
+
+  if (entry == NULL)
+    return false;
+  list_remove (&entry->elem);
+  file_close (entry->file);
+  free (entry);
+  return true;
+}
+
+// 종료 시점에 일반 파일 해제
+void
+process_fd_close_all (void)
+{
+  struct list *files = &thread_current ()->open_files;
+
+  while (!list_empty (files))
+    {
+      struct fd_entry *entry = list_entry (list_pop_front (files),
+                                          struct fd_entry, elem);
+
+      file_close (entry->file);
+      free (entry);
+    }
+}
 
 static void
 child_status_release (struct child_status *status)
@@ -230,6 +318,8 @@ process_exit (void)
   struct thread *cur = thread_current ();
   struct child_status *own = cur->own_status;
   uint32_t *pd;
+
+  process_fd_close_all ();
 
   //waiting, pointer 남기지 않고 child thread 분리
   while (!list_empty (&cur->children))

@@ -466,6 +466,8 @@ init_thread (struct thread *t, const char *name, int priority)
 #ifdef USERPROG
   list_init (&t->children);
   t->own_status = NULL;
+  list_init (&t->open_files);
+  t->next_fd = 2;
 #endif
 
   old_level = intr_disable ();

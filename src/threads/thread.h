@@ -98,6 +98,8 @@ struct thread
     uint32_t *pagedir;                  /* Page directory. */
     struct list children;              // child당 one reference
     struct child_status *own_status;    //process의 child reference
+    struct list open_files;            //소유된 file descriptor 
+    int next_fd;                       // Next ordinary fd
 #endif
 
     /* Owned by thread.c. */
