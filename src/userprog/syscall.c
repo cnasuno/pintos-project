@@ -4,6 +4,8 @@
 #include <syscall-nr.h>
 #include "devices/input.h"
 #include "devices/shutdown.h"
+#include "filesys/file.h"
+#include "filesys/filesys.h"
 #include "userprog/pagedir.h"
 #include "userprog/process.h"
 #include "threads/interrupt.h"
@@ -244,17 +246,44 @@ syscall_handler (struct intr_frame *f)
       f->eax = process_wait ((tid_t) args[0]);
       return;
     case SYS_CREATE:
-      /* TODO (Stage 5): create the file at args[0], size args[1]. */
-      break;
+      if (!user_string_valid ((const char *) args[0]))
+        syscall_abort ();
+
+      f->eax = args[1] <= INT32_MAX
+               && filesys_create ((const char *) args[0], (off_t) args[1]);
+      return;
     case SYS_REMOVE:
-      /* TODO (Stage 5): remove the file at args[0]. */
-      break;
+      if (!user_string_valid ((const char *) args[0]))
+        syscall_abort ();
+      f->eax = filesys_remove ((const char *) args[0]);
+      return;
     case SYS_OPEN:
-      /* TODO (Stage 5): open the file at args[0]. */
-      break;
+      {
+        struct file *file;
+        int fd;
+
+        if (!user_string_valid ((const char *) args[0]))
+          syscall_abort ();
+        file = filesys_open ((const char *) args[0]);
+        if (file == NULL)
+          {
+            f->eax = -1;
+            return;
+          }
+        fd = process_fd_install (file);
+        /* Install transfers ownership only on success. */
+        if (fd == -1)
+          file_close (file);
+        f->eax = fd;
+        return;
+      }
     case SYS_FILESIZE:
-      /* TODO (Stage 5): get the size of descriptor args[0]. */
-      break;
+      {
+        struct file *file = process_fd_lookup ((int32_t) args[0]);
+
+        f->eax = file != NULL ? file_length (file) : -1;
+        return;
+      }
     case SYS_READ:
       f->eax = syscall_read ((int32_t) args[0], (void *) args[1], args[2]);
       return;
@@ -268,8 +297,8 @@ syscall_handler (struct intr_frame *f)
       /* TODO (Stage 5): get the position of descriptor args[0]. */
       break;
     case SYS_CLOSE:
-      /* TODO (Stage 5): close descriptor args[0]. */
-      break;
+      process_fd_close ((int32_t) args[0]);
+      return;
     default:
       syscall_abort ();
     }
