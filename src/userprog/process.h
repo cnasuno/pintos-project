@@ -4,6 +4,9 @@
 #include "threads/thread.h"
 
 struct file;
+struct lock;
+
+extern struct lock filesys_lock;
 
 tid_t process_execute (const char *file_name);
 int process_wait (tid_t);
@@ -13,6 +16,7 @@ void process_activate (void);
 
 int process_fd_install (struct file *);
 struct file *process_fd_lookup (int fd);
+
 bool process_fd_close (int fd);
 void process_fd_close_all (void);
 

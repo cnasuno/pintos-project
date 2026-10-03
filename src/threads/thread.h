@@ -100,6 +100,7 @@ struct thread
     struct child_status *own_status;    //process의 child reference
     struct list open_files;            //소유된 file descriptor 
     int next_fd;                       // Next ordinary fd
+    struct file *executable_file;    
 #endif
 
     /* Owned by thread.c. */

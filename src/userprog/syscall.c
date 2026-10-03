@@ -9,6 +9,7 @@
 #include "userprog/pagedir.h"
 #include "userprog/process.h"
 #include "threads/interrupt.h"
+#include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
@@ -22,6 +23,7 @@ static int syscall_write (int, const void *, unsigned);
 void
 syscall_init (void) 
 {
+  lock_init (&filesys_lock);
   intr_register_int (0x30, 3, INTR_ON, syscall_handler, "syscall");
 }
 
@@ -101,7 +103,14 @@ syscall_read (int fd, void *buffer, unsigned size)
     syscall_abort ();
 
   if (file != NULL)
-    return file_read (file, buffer, (off_t) size);
+    {
+      int bytes_read;
+
+      lock_acquire (&filesys_lock);
+      bytes_read = file_read (file, buffer, (off_t) size);
+      lock_release (&filesys_lock);
+      return bytes_read;
+    }
 
   for (i = 0; i < size; i++)
     destination[i] = input_getc ();
@@ -125,7 +134,14 @@ syscall_write (int fd, const void *buffer, unsigned size)
     syscall_abort ();
 
   if (file != NULL)
-    return file_write (file, buffer, (off_t) size);
+    {
+      int bytes_written;
+
+      lock_acquire (&filesys_lock);
+      bytes_written = file_write (file, buffer, (off_t) size);
+      lock_release (&filesys_lock);
+      return bytes_written;
+    }
 
   putbuf (buffer, size);
   return size;
@@ -266,13 +282,17 @@ syscall_handler (struct intr_frame *f)
       if (!user_string_valid ((const char *) args[0]))
         syscall_abort ();
 
+      lock_acquire (&filesys_lock);
       f->eax = args[1] <= INT32_MAX
                && filesys_create ((const char *) args[0], (off_t) args[1]);
+      lock_release (&filesys_lock);
       return;
     case SYS_REMOVE:
       if (!user_string_valid ((const char *) args[0]))
         syscall_abort ();
+      lock_acquire (&filesys_lock);
       f->eax = filesys_remove ((const char *) args[0]);
+      lock_release (&filesys_lock);
       return;
     case SYS_OPEN:
       {
@@ -281,9 +301,11 @@ syscall_handler (struct intr_frame *f)
 
         if (!user_string_valid ((const char *) args[0]))
           syscall_abort ();
+        lock_acquire (&filesys_lock);
         file = filesys_open ((const char *) args[0]);
         if (file == NULL)
           {
+            lock_release (&filesys_lock);
             f->eax = -1;
             return;
           }
@@ -291,6 +313,7 @@ syscall_handler (struct intr_frame *f)
         /* Install transfers ownership only on success. */
         if (fd == -1)
           file_close (file);
+        lock_release (&filesys_lock);
         f->eax = fd;
         return;
       }
@@ -298,7 +321,9 @@ syscall_handler (struct intr_frame *f)
       {
         struct file *file = process_fd_lookup ((int32_t) args[0]);
 
+        lock_acquire (&filesys_lock);
         f->eax = file != NULL ? file_length (file) : -1;
+        lock_release (&filesys_lock);
         return;
       }
     case SYS_READ:
@@ -312,18 +337,26 @@ syscall_handler (struct intr_frame *f)
         struct file *file = process_fd_lookup ((int32_t) args[0]);
 
         if (file != NULL && args[1] <= INT32_MAX)
-          file_seek (file, (off_t) args[1]);
+          {
+            lock_acquire (&filesys_lock);
+            file_seek (file, (off_t) args[1]);
+            lock_release (&filesys_lock);
+          }
         return;
       }
     case SYS_TELL:
       {
         struct file *file = process_fd_lookup ((int32_t) args[0]);
 
+        lock_acquire (&filesys_lock);
         f->eax = file != NULL ? file_tell (file) : -1;
+        lock_release (&filesys_lock);
         return;
       }
     case SYS_CLOSE:
+      lock_acquire (&filesys_lock);
       process_fd_close ((int32_t) args[0]);
+      lock_release (&filesys_lock);
       return;
     default:
       syscall_abort ();

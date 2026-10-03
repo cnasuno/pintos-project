@@ -21,6 +21,8 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
+struct lock filesys_lock;
+
 struct fd_entry
   {
     int fd;
@@ -108,8 +110,10 @@ process_fd_lookup (int fd)
 bool
 process_fd_close (int fd)
 {
-  struct fd_entry *entry = find_fd (fd);
+  struct fd_entry *entry;
 
+  ASSERT (lock_held_by_current_thread (&filesys_lock));
+  entry = find_fd (fd);
   if (entry == NULL)
     return false;
   list_remove (&entry->elem);
@@ -124,6 +128,7 @@ process_fd_close_all (void)
 {
   struct list *files = &thread_current ()->open_files;
 
+  ASSERT (lock_held_by_current_thread (&filesys_lock));
   while (!list_empty (files))
     {
       struct fd_entry *entry = list_entry (list_pop_front (files),
@@ -319,7 +324,15 @@ process_exit (void)
   struct child_status *own = cur->own_status;
   uint32_t *pd;
 
+  lock_acquire (&filesys_lock);
   process_fd_close_all ();
+  if (cur->executable_file != NULL)
+    {
+      file_allow_write (cur->executable_file);
+      file_close (cur->executable_file);
+      cur->executable_file = NULL;
+    }
+  lock_release (&filesys_lock);
 
   //waiting, pointer 남기지 않고 child thread 분리
   while (!list_empty (&cur->children))
@@ -456,6 +469,7 @@ load (const char *cmdline, void (**eip) (void), void **esp)
   char *file_name, *save_ptr;
   off_t file_ofs;
   bool success = false;
+  bool filesys_locked = false;
   int i;
 
   /* Allocate and activate page directory. */
@@ -475,6 +489,8 @@ load (const char *cmdline, void (**eip) (void), void **esp)
     goto done;
 
   /* Open executable file. */
+  lock_acquire (&filesys_lock);
+  filesys_locked = true;
   file = filesys_open (file_name);
   if (file == NULL) 
     {
@@ -567,7 +583,17 @@ load (const char *cmdline, void (**eip) (void), void **esp)
 
  done:
   /* We arrive here whether the load is successful or not. */
-  file_close (file);
+  if (filesys_locked)
+    {
+      if (success)
+        {
+          file_deny_write (file);
+          t->executable_file = file;
+          file = NULL;               
+        }
+      file_close (file);
+      lock_release (&filesys_lock);
+    }
   if (cmdline_copy != NULL)
     palloc_free_page (cmdline_copy);
   return success;
@@ -582,6 +608,7 @@ static bool install_page (void *upage, void *kpage, bool writable);
 static bool
 validate_segment (const struct Elf32_Phdr *phdr, struct file *file) 
 {
+  ASSERT (lock_held_by_current_thread (&filesys_lock));
   /* p_offset and p_vaddr must have the same page offset. */
   if ((phdr->p_offset & PGMASK) != (phdr->p_vaddr & PGMASK)) 
     return false; 
@@ -643,6 +670,7 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
   ASSERT ((read_bytes + zero_bytes) % PGSIZE == 0);
   ASSERT (pg_ofs (upage) == 0);
   ASSERT (ofs % PGSIZE == 0);
+  ASSERT (lock_held_by_current_thread (&filesys_lock));
 
   file_seek (file, ofs);
   while (read_bytes > 0 || zero_bytes > 0) 
