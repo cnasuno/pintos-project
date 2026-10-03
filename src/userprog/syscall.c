@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <syscall-nr.h>
+#include "devices/input.h"
+#include "devices/shutdown.h"
 #include "userprog/pagedir.h"
 #include "userprog/process.h"
 #include "threads/interrupt.h"
@@ -12,6 +14,8 @@ static void syscall_handler (struct intr_frame *);
 static bool syscall_arg_count (uint32_t, unsigned *);
 static bool read_syscall_args (const struct intr_frame *, unsigned, uint32_t *);
 static void syscall_abort (void) NO_RETURN;
+static int syscall_read (int, void *, unsigned);
+static int syscall_write (int, const void *, unsigned);
 
 void
 syscall_init (void) 
@@ -73,6 +77,39 @@ copy_user_u32 (const void *uaddr, uint32_t *out)
     return false;
   memcpy (out, uaddr, sizeof *out);
   return true;
+}
+
+static int
+syscall_read (int fd, void *buffer, unsigned size)
+{
+  uint8_t *destination = buffer;
+  unsigned i;
+
+  if (fd != STDIN_FILENO)
+    return -1;
+  if (size == 0)
+    return 0;
+  //입력 전 매핑 검증
+  if (!user_range_valid (buffer, size))
+    syscall_abort ();
+
+  for (i = 0; i < size; i++)
+    destination[i] = input_getc ();
+  return size;
+}
+
+static int
+syscall_write (int fd, const void *buffer, unsigned size)
+{
+  if (fd != STDOUT_FILENO)
+    return -1;
+  if (size == 0)
+    return 0;
+  if (!user_range_valid (buffer, size))
+    syscall_abort ();
+
+  putbuf (buffer, size);
+  return size;
 }
 
 
@@ -151,8 +188,7 @@ syscall_handler (struct intr_frame *f)
   switch (number)
     {
     case SYS_HALT:
-      /* TODO (Stage 4): power off. */
-      break;
+      shutdown_power_off ();
     case SYS_EXIT:
       process_terminate ((int32_t) args[0]);
     case SYS_EXEC:
@@ -176,11 +212,11 @@ syscall_handler (struct intr_frame *f)
       /* TODO (Stage 5): get the size of descriptor args[0]. */
       break;
     case SYS_READ:
-      /* TODO (Stages 4/5): read args[2] bytes into args[1] from args[0]. */
-      break;
+      f->eax = syscall_read ((int32_t) args[0], (void *) args[1], args[2]);
+      return;
     case SYS_WRITE:
-      /* TODO (Stages 4/5): write args[2] bytes from args[1] to args[0]. */
-      break;
+      f->eax = syscall_write ((int32_t) args[0], (const void *) args[1], args[2]);
+      return;
     case SYS_SEEK:
       /* TODO (Stage 5): seek descriptor args[0] to args[1]. */
       break;
