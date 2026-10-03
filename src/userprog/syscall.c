@@ -84,16 +84,24 @@ copy_user_u32 (const void *uaddr, uint32_t *out)
 static int
 syscall_read (int fd, void *buffer, unsigned size)
 {
+  struct file *file = NULL;
   uint8_t *destination = buffer;
   unsigned i;
 
   if (fd != STDIN_FILENO)
-    return -1;
+    {
+      file = process_fd_lookup (fd);
+      if (file == NULL)
+        return -1;
+    }
   if (size == 0)
     return 0;
   //입력 전 매핑 검증
   if (!user_range_valid (buffer, size))
     syscall_abort ();
+
+  if (file != NULL)
+    return file_read (file, buffer, (off_t) size);
 
   for (i = 0; i < size; i++)
     destination[i] = input_getc ();
@@ -103,12 +111,21 @@ syscall_read (int fd, void *buffer, unsigned size)
 static int
 syscall_write (int fd, const void *buffer, unsigned size)
 {
+  struct file *file = NULL;
+
   if (fd != STDOUT_FILENO)
-    return -1;
+    {
+      file = process_fd_lookup (fd);
+      if (file == NULL)
+        return -1;
+    }
   if (size == 0)
     return 0;
   if (!user_range_valid (buffer, size))
     syscall_abort ();
+
+  if (file != NULL)
+    return file_write (file, buffer, (off_t) size);
 
   putbuf (buffer, size);
   return size;
@@ -291,11 +308,20 @@ syscall_handler (struct intr_frame *f)
       f->eax = syscall_write ((int32_t) args[0], (const void *) args[1], args[2]);
       return;
     case SYS_SEEK:
-      /* TODO (Stage 5): seek descriptor args[0] to args[1]. */
-      break;
+      {
+        struct file *file = process_fd_lookup ((int32_t) args[0]);
+
+        if (file != NULL && args[1] <= INT32_MAX)
+          file_seek (file, (off_t) args[1]);
+        return;
+      }
     case SYS_TELL:
-      /* TODO (Stage 5): get the position of descriptor args[0]. */
-      break;
+      {
+        struct file *file = process_fd_lookup ((int32_t) args[0]);
+
+        f->eax = file != NULL ? file_tell (file) : -1;
+        return;
+      }
     case SYS_CLOSE:
       process_fd_close ((int32_t) args[0]);
       return;
