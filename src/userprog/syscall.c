@@ -113,6 +113,39 @@ syscall_write (int fd, const void *buffer, unsigned size)
 }
 
 
+//양수 아닌 input-0 리턴
+int
+fibonacci (int n)
+{
+  uint32_t previous = 0;
+  uint32_t current = 1;
+  int i;
+
+  if (n <= 0)
+    return 0;
+  for (i = 1; i < n; i++)
+    {
+      uint32_t next = previous + current;
+      previous = current;
+      current = next;
+    }
+  return (int32_t) current;
+}
+
+int
+max_of_four_int (int a, int b, int c, int d)
+{
+  int maximum = a;
+
+  if (b > maximum)
+    maximum = b;
+  if (c > maximum)
+    maximum = c;
+  if (d > maximum)
+    maximum = d;
+  return maximum;
+}
+
 static bool
 syscall_arg_count (uint32_t number, unsigned *argc)
 {
@@ -129,6 +162,7 @@ syscall_arg_count (uint32_t number, unsigned *argc)
     case SYS_FILESIZE:
     case SYS_TELL:
     case SYS_CLOSE:
+    case SYS_FIBONACCI:
       *argc = 1;
       break;
     case SYS_CREATE:
@@ -138,6 +172,9 @@ syscall_arg_count (uint32_t number, unsigned *argc)
     case SYS_READ:
     case SYS_WRITE:
       *argc = 3;
+      break;
+    case SYS_MAX_OF_FOUR_INT:
+      *argc = 4;
       break;
     default:
       return false;
@@ -155,7 +192,7 @@ read_syscall_args (const struct intr_frame *f, unsigned argc, uint32_t *args)
   uintptr_t stack = (uintptr_t) f->esp;
   unsigned i;
 
-  if (argc > 3
+  if (argc > 4
       || !user_range_valid (f->esp, (argc + 1) * sizeof (uint32_t)))
     return false;
 
@@ -177,7 +214,7 @@ static void
 syscall_handler (struct intr_frame *f)
 {
   uint32_t number;
-  uint32_t args[3];
+  uint32_t args[4];
   unsigned argc;
 
   if (!copy_user_u32 (f->esp, &number)
@@ -187,6 +224,13 @@ syscall_handler (struct intr_frame *f)
 
   switch (number)
     {
+    case SYS_FIBONACCI:
+      f->eax = fibonacci ((int32_t) args[0]);
+      return;
+    case SYS_MAX_OF_FOUR_INT:
+      f->eax = max_of_four_int ((int32_t) args[0], (int32_t) args[1],
+                               (int32_t) args[2], (int32_t) args[3]);
+      return;
     case SYS_HALT:
       shutdown_power_off ();
     case SYS_EXIT:
