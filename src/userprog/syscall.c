@@ -3,6 +3,7 @@
 #include <string.h>
 #include <syscall-nr.h>
 #include "userprog/pagedir.h"
+#include "userprog/process.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
@@ -74,7 +75,7 @@ copy_user_u32 (const void *uaddr, uint32_t *out)
   return true;
 }
 
-/* Only recognize the calls in the current user-program assignment. */
+
 static bool
 syscall_arg_count (uint32_t number, unsigned *argc)
 {
@@ -107,8 +108,10 @@ syscall_arg_count (uint32_t number, unsigned *argc)
   return true;
 }
 
-/* Validate the required stack range before computing argument addresses.
-   Pointer-valued arguments are only copied here, not dereferenced. */
+
+// 인자 주소 계산 전 필수 스택 범위 검증
+// 포인터 타입 인자-복사 수행
+
 static bool
 read_syscall_args (const struct intr_frame *f, unsigned argc, uint32_t *args)
 {
@@ -126,11 +129,11 @@ read_syscall_args (const struct intr_frame *f, unsigned argc, uint32_t *args)
   return true;
 }
 
-/* Minimal kernel-side abort.  Exit status and messages belong to Stage 4. */
+// 커널 abort
 static void
 syscall_abort (void)
 {
-  thread_exit ();
+  process_terminate (-1);
 }
 
 static void
@@ -151,14 +154,15 @@ syscall_handler (struct intr_frame *f)
       /* TODO (Stage 4): power off. */
       break;
     case SYS_EXIT:
-      /* TODO (Stage 4): exit with args[0]. */
-      break;
+      process_terminate ((int32_t) args[0]);
     case SYS_EXEC:
-      /* TODO (Stage 4): execute the command at args[0]. */
-      break;
+      if (!user_string_valid ((const char *) args[0]))
+        syscall_abort ();
+      f->eax = process_execute ((const char *) args[0]);
+      return;
     case SYS_WAIT:
-      /* TODO (Stage 4): wait for the child in args[0]. */
-      break;
+      f->eax = process_wait ((tid_t) args[0]);
+      return;
     case SYS_CREATE:
       /* TODO (Stage 5): create the file at args[0], size args[1]. */
       break;
@@ -190,6 +194,6 @@ syscall_handler (struct intr_frame *f)
       syscall_abort ();
     }
 
-  /* Recognized calls have no implementation yet. */
+
   syscall_abort ();
 }

@@ -96,6 +96,8 @@ struct thread
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
+    struct list children;              // child당 one reference
+    struct child_status *own_status;    //process의 child reference
 #endif
 
     /* Owned by thread.c. */

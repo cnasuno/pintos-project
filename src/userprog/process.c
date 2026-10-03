@@ -14,21 +14,64 @@
 #include "threads/flags.h"
 #include "threads/init.h"
 #include "threads/interrupt.h"
+#include "threads/malloc.h"
 #include "threads/palloc.h"
+#include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 
+//부모, 자식 각각 thread lifetime이랑 무관한 reference 소유
+//부모-elem 접근, 자식-semaphore로 결과 게시
+struct child_status
+  {
+    tid_t tid;
+    int exit_status;
+    bool load_success;
+    struct semaphore load_done;
+    struct semaphore exit_done;
+    unsigned refs;
+    struct lock ref_lock;
+    struct list_elem elem;
+  };
+
+
+//thread_create 성공할 때까지 부모가 소유, 이후 자식이 소유
+struct process_start_info
+  {
+    char *cmdline;
+    struct child_status *status;
+  };
+
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
+static void child_status_release (struct child_status *);
+
+static void
+child_status_release (struct child_status *status)
+{
+  bool last;
+
+  lock_acquire (&status->ref_lock);
+  ASSERT (status->refs > 0);
+  last = --status->refs == 0;
+  lock_release (&status->ref_lock);
+  if (last)
+    free (status);
+}
 
 /* Starts a new thread running a user program loaded from
    FILENAME.  The new thread may be scheduled (and may even exit)
    before process_execute() returns.  Returns the new process's
-   thread id, or TID_ERROR if the thread cannot be created. */
+   thread id, or TID_ERROR if the thread cannot be created. *//
 tid_t
 process_execute (const char *file_name) 
 {
   char *fn_copy;
+  const char *first;
+  char name[sizeof thread_current ()->name];
+  size_t i;
+  struct process_start_info *start;
+  struct child_status *status;
   tid_t tid;
 
   /* Make a copy of FILE_NAME.
@@ -42,21 +85,77 @@ process_execute (const char *file_name)
       return TID_ERROR;
     }
 
-  /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
+  //thread 이름 추출
+  first = fn_copy;
+  while (*first == ' ')
+    first++;
+  if (*first == '\0')
+    {
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
+  for (i = 0; i < sizeof name - 1 && first[i] != '\0' && first[i] != ' '; i++)
+    name[i] = first[i];
+  name[i] = '\0';
+
+  start = malloc (sizeof *start);
+  if (start == NULL)
+    {
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
+  status = malloc (sizeof *status);
+  if (status == NULL)
+    {
+      free (start);
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
+  status->tid = TID_ERROR;
+  status->exit_status = -1;
+  status->load_success = false;
+  sema_init (&status->load_done, 0);
+  sema_init (&status->exit_done, 0);
+  status->refs = 2;               // 부모 + reserved child reference
+  lock_init (&status->ref_lock);
+  start->cmdline = fn_copy;
+  start->status = status;
+
+  tid = thread_create (name, PRI_DEFAULT, start_process, start);
   if (tid == TID_ERROR)
-    palloc_free_page (fn_copy); 
+    {
+      free (start);
+      palloc_free_page (fn_copy);
+      child_status_release (status); // reserved child reference cancel
+      child_status_release (status); // 부모 reference release
+      return TID_ERROR;
+    }
+
+  list_push_back (&thread_current ()->children, &status->elem);
+  sema_down (&status->load_done);
+  if (!status->load_success)
+    {
+      list_remove (&status->elem);
+      child_status_release (status);
+      return TID_ERROR;
+    }
   return tid;
 }
 
 /* A thread function that loads a user process and starts it
    running. */
 static void
-start_process (void *file_name_)
+start_process (void *start_)
 {
-  char *file_name = file_name_;
+  struct process_start_info *start = start_;
+  char *file_name = start->cmdline;
+  struct child_status *status = start->status;
   struct intr_frame if_;
   bool success;
+
+  thread_current ()->own_status = status;
+  status->tid = thread_tid ();
+  free (start);
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
@@ -67,8 +166,10 @@ start_process (void *file_name_)
 
   /* If load failed, quit. */
   palloc_free_page (file_name);
+  status->load_success = success;
+  sema_up (&status->load_done);
   if (!success) 
-    thread_exit ();
+    process_terminate (-1);
 
   /* Start the user process by simulating a return from an
      interrupt, implemented by intr_exit (in
@@ -85,14 +186,41 @@ start_process (void *file_name_)
    exception), returns -1.  If TID is invalid or if it was not a
    child of the calling process, or if process_wait() has already
    been successfully called for the given TID, returns -1
-   immediately, without waiting.
-
-   This function will be implemented in problem 2-2.  For now, it
-   does nothing. */
+   immediately, without waiting. */
 int
-process_wait (tid_t child_tid UNUSED) 
+process_wait (tid_t child_tid)
 {
+  struct list *children = &thread_current ()->children;
+  struct list_elem *e;
+
+  for (e = list_begin (children); e != list_end (children); e = list_next (e))
+    {
+      struct child_status *status = list_entry (e, struct child_status, elem);
+
+      if (status->tid == child_tid)
+        {
+          int exit_status;
+
+          list_remove (e);
+          sema_down (&status->exit_done);
+          exit_status = status->exit_status;
+          child_status_release (status);
+          return exit_status;
+        }
+    }
   return -1;
+}
+
+//explicit exit, syscall validation 실패-same path 사용
+//unhandled user exception-기본 상태 -1 유지
+void
+process_terminate (int status)
+{
+  struct child_status *own = thread_current ()->own_status;
+
+  if (own != NULL)
+    own->exit_status = status;
+  thread_exit ();
 }
 
 /* Free the current process's resources. */
@@ -100,7 +228,17 @@ void
 process_exit (void)
 {
   struct thread *cur = thread_current ();
+  struct child_status *own = cur->own_status;
   uint32_t *pd;
+
+  //waiting, pointer 남기지 않고 child thread 분리
+  while (!list_empty (&cur->children))
+    {
+      struct list_elem *e = list_pop_front (&cur->children);
+      child_status_release (list_entry (e, struct child_status, elem));
+    }
+  if (own != NULL && own->load_success)
+    printf ("%s: exit(%d)\n", cur->name, own->exit_status);
 
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -117,6 +255,13 @@ process_exit (void)
       cur->pagedir = NULL;
       pagedir_activate (NULL);
       pagedir_destroy (pd);
+    }
+
+  if (own != NULL)
+    {
+      cur->own_status = NULL;
+      sema_up (&own->exit_done);
+      child_status_release (own);
     }
 }
 
