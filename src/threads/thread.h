@@ -90,8 +90,11 @@ struct thread
     int priority;                       /* Priority. */
     struct list_elem allelem;           /* List element for all threads list. */
 
-    /* Shared between thread.c and synch.c. */
+   /* Shared between thread.c and synch.c. */
     struct list_elem elem;              /* List element. */
+
+    /* Owned by devices/timer.c. */
+    int64_t wakeup_tick;                 /* Absolute tick at which to wake. */
 
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
