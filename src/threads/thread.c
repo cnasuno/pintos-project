@@ -54,6 +54,13 @@ static long long user_ticks;    /* # of timer ticks in user programs. */
 #define TIME_SLICE 4            /* # of timer ticks to give each thread. */
 static unsigned thread_ticks;   /* # of timer ticks since last yield. */
 
+#ifndef USERPROG
+
+#define AGING_INTERVAL 4
+bool thread_prior_aging;        /* Enabled only by the -aging option. */
+static void thread_aging (void);
+#endif
+
 /* If false (default), use round-robin scheduler.
    If true, use multi-level feedback queue scheduler.
    Controlled by kernel command-line option "-o mlfqs". */
@@ -134,10 +141,51 @@ thread_tick (void)
   else
     kernel_ticks++;
 
+#ifndef USERPROG
+  if (thread_prior_aging)
+    thread_aging ();
+#endif
+
   /* Enforce preemption. */
   if (++thread_ticks >= TIME_SLICE)
     intr_yield_on_return ();
 }
+
+#ifndef USERPROG
+
+static void
+thread_aging (void)
+{
+  struct list_elem *e;
+
+  ASSERT (intr_context ());
+  ASSERT (intr_get_level () == INTR_OFF);
+
+  for (e = list_begin (&ready_list); e != list_end (&ready_list);
+       e = list_next (e))
+    {
+      struct thread *t = list_entry (e, struct thread, elem);
+
+      ASSERT (t->status == THREAD_READY);
+      if (t == idle_thread)
+        continue;
+      if (t->priority == PRI_MAX)
+        {
+          t->ready_wait_ticks = 0;
+          continue;
+        }
+      if (++t->ready_wait_ticks == AGING_INTERVAL)
+        {
+          t->priority++;
+          t->ready_wait_ticks = 0;
+        }
+    }
+
+  /* In this interrupt context the existing helper only requests a
+     yield on return, after all READY priorities have been updated. */
+  thread_preempt_if_needed ();
+}
+#endif
 
 /* Prints thread statistics. */
 void
@@ -200,6 +248,7 @@ thread_create (const char *name, int priority,
 
   /* Add to run queue. */
   thread_unblock (t);
+  thread_preempt_if_needed ();
 
   return tid;
 }
@@ -239,6 +288,41 @@ thread_unblock (struct thread *t)
   ASSERT (t->status == THREAD_BLOCKED);
   list_push_back (&ready_list, &t->elem);
   t->status = THREAD_READY;
+  if (intr_context ())
+    thread_preempt_if_needed ();
+  intr_set_level (old_level);
+}
+
+bool
+thread_priority_less (const struct list_elem *a, const struct list_elem *b,
+                      void *aux UNUSED)
+{
+  const struct thread *ta = list_entry (a, struct thread, elem);
+  const struct thread *tb = list_entry (b, struct thread, elem);
+
+  return ta->priority < tb->priority;
+}
+
+void
+thread_preempt_if_needed (void)
+{
+  enum intr_level old_level = intr_disable ();
+
+  if (!list_empty (&ready_list))
+    {
+      struct thread *cur = thread_current ();
+      struct thread *next = list_entry (list_max (&ready_list,
+                                                  thread_priority_less, NULL),
+                                       struct thread, elem);
+
+      if (cur == idle_thread || next->priority > cur->priority)
+        {
+          if (intr_context ())
+            intr_yield_on_return ();
+          else
+            thread_yield ();
+        }
+    }
   intr_set_level (old_level);
 }
 
@@ -335,7 +419,13 @@ thread_foreach (thread_action_func *func, void *aux)
 void
 thread_set_priority (int new_priority) 
 {
+  enum intr_level old_level;
+
+  ASSERT (PRI_MIN <= new_priority && new_priority <= PRI_MAX);
+  old_level = intr_disable ();
   thread_current ()->priority = new_priority;
+  thread_preempt_if_needed ();
+  intr_set_level (old_level);
 }
 
 /* Returns the current thread's priority. */
@@ -500,7 +590,11 @@ next_thread_to_run (void)
   if (list_empty (&ready_list))
     return idle_thread;
   else
-    return list_entry (list_pop_front (&ready_list), struct thread, elem);
+    {
+      struct list_elem *e = list_max (&ready_list, thread_priority_less, NULL);
+      list_remove (e);
+      return list_entry (e, struct thread, elem);
+    }
 }
 
 /* Completes a thread switch by activating the new thread's page
@@ -528,6 +622,11 @@ thread_schedule_tail (struct thread *prev)
 
   /* Mark us as running. */
   cur->status = THREAD_RUNNING;
+
+#ifndef USERPROG
+  if (thread_prior_aging)
+    cur->ready_wait_ticks = 0;
+#endif
 
   /* Start new time slice. */
   thread_ticks = 0;

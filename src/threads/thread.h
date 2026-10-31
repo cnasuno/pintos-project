@@ -96,6 +96,10 @@ struct thread
     /* Owned by devices/timer.c. */
     int64_t wakeup_tick;                 /* Absolute tick at which to wake. */
 
+#ifndef USERPROG
+    unsigned ready_wait_ticks;         
+#endif
+
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
@@ -114,6 +118,10 @@ struct thread
    If true, use multi-level feedback queue scheduler.
    Controlled by kernel command-line option "-o mlfqs". */
 extern bool thread_mlfqs;
+
+#ifndef USERPROG
+extern bool thread_prior_aging;
+#endif
 
 void thread_init (void);
 void thread_start (void);
@@ -140,6 +148,11 @@ void thread_foreach (thread_action_func *, void *);
 
 int thread_get_priority (void);
 void thread_set_priority (int);
+
+bool thread_priority_less (const struct list_elem *, const struct list_elem *,
+                           void *aux);
+
+void thread_preempt_if_needed (void);
 
 int thread_get_nice (void);
 void thread_set_nice (int);
