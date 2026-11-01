@@ -4,6 +4,7 @@
 #include <random.h>
 #include <stdio.h>
 #include <string.h>
+#include "devices/timer.h"
 #include "threads/flags.h"
 #include "threads/interrupt.h"
 #include "threads/intr-stubs.h"
@@ -61,10 +62,11 @@ bool thread_prior_aging;        /* Enabled only by the -aging option. */
 static void thread_aging (void);
 #endif
 
-/* If false (default), use round-robin scheduler.
-   If true, use multi-level feedback queue scheduler.
-   Controlled by kernel command-line option "-o mlfqs". */
+/* Select BSD scheduling with -mlfqs; otherwise retain priority scheduling. */
 bool thread_mlfqs;
+static fixed_point load_avg;  
+static int mlfqs_priority (const struct thread *);
+static void mlfqs_tick (void);
 
 static void kernel_thread (thread_func *, void *aux);
 
@@ -99,6 +101,7 @@ thread_init (void)
   lock_init (&tid_lock);
   list_init (&ready_list);
   list_init (&all_list);
+  load_avg = 0;
 
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread ();
@@ -141,14 +144,82 @@ thread_tick (void)
   else
     kernel_ticks++;
 
+  if (thread_mlfqs)
+    mlfqs_tick ();
 #ifndef USERPROG
-  if (thread_prior_aging)
+  else if (thread_prior_aging)
     thread_aging ();
 #endif
 
   /* Enforce preemption. */
   if (++thread_ticks >= TIME_SLICE)
     intr_yield_on_return ();
+}
+
+
+static int
+mlfqs_priority (const struct thread *t)
+{
+  int64_t penalty = ((int64_t) t->recent_cpu
+                     + (int64_t) t->nice * 8 * FP_SCALE) / (4 * FP_SCALE);
+  int64_t priority = PRI_MAX - penalty;
+
+  if (priority < PRI_MIN)
+    return PRI_MIN;
+  if (priority > PRI_MAX)
+    return PRI_MAX;
+  return priority;
+}
+
+static void
+mlfqs_tick (void)
+{
+  struct thread *cur = thread_current ();
+  int64_t ticks = timer_ticks ();
+  bool second = ticks % TIMER_FREQ == 0;
+  bool priorities = ticks % TIME_SLICE == 0;
+  fixed_point coefficient = 0;
+  struct list_elem *e;
+
+  ASSERT (intr_context ());
+  ASSERT (intr_get_level () == INTR_OFF);
+
+  if (cur != idle_thread)
+    cur->recent_cpu += fp_from_int (1);
+
+  if (second)
+    {
+      int ready_threads = cur != idle_thread ? 1 : 0;
+      fixed_point twice_load;
+
+      for (e = list_begin (&ready_list); e != list_end (&ready_list);
+           e = list_next (e))
+        if (list_entry (e, struct thread, elem) != idle_thread)
+          ready_threads++;
+
+      load_avg = ((int64_t) 59 * load_avg
+                  + (int64_t) ready_threads * FP_SCALE) / 60;
+      twice_load = 2 * load_avg;
+      coefficient = fp_divide (twice_load, twice_load + fp_from_int (1));
+    }
+
+  if (second || priorities)
+    {
+      for (e = list_begin (&all_list); e != list_end (&all_list);
+           e = list_next (e))
+        {
+          struct thread *t = list_entry (e, struct thread, allelem);
+
+          if (t == idle_thread)
+            continue;
+          if (second)
+            t->recent_cpu = fp_multiply (coefficient, t->recent_cpu)
+                            + fp_from_int (t->nice);
+          if (priorities)
+            t->priority = mlfqs_priority (t);
+        }
+      thread_preempt_if_needed ();
+    }
 }
 
 #ifndef USERPROG
@@ -245,6 +316,15 @@ thread_create (const char *name, int priority,
   sf = alloc_frame (t, sizeof *sf);
   sf->eip = switch_entry;
   sf->ebp = 0;
+
+  if (thread_mlfqs && function == idle)
+    {
+      ASSERT (intr_get_level () == INTR_OFF);
+      t->nice = 0;
+      t->recent_cpu = 0;
+      t->priority = PRI_MIN;
+      idle_thread = t;
+    }
 
   /* Add to run queue. */
   thread_unblock (t);
@@ -421,6 +501,9 @@ thread_set_priority (int new_priority)
 {
   enum intr_level old_level;
 
+  if (thread_mlfqs)
+    return;
+
   ASSERT (PRI_MIN <= new_priority && new_priority <= PRI_MAX);
   old_level = intr_disable ();
   thread_current ()->priority = new_priority;
@@ -437,33 +520,50 @@ thread_get_priority (void)
 
 /* Sets the current thread's nice value to NICE. */
 void
-thread_set_nice (int nice UNUSED) 
+thread_set_nice (int nice)
 {
-  /* Not yet implemented. */
+  enum intr_level old_level;
+  struct thread *cur;
+
+  if (!thread_mlfqs)
+    return;
+
+  ASSERT (nice >= -20 && nice <= 20);
+  old_level = intr_disable ();
+  cur = thread_current ();
+  cur->nice = nice;
+  cur->priority = mlfqs_priority (cur);
+  thread_preempt_if_needed ();
+  intr_set_level (old_level);
 }
 
 /* Returns the current thread's nice value. */
 int
 thread_get_nice (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return thread_mlfqs ? thread_current ()->nice : 0;
 }
 
 /* Returns 100 times the system load average. */
 int
 thread_get_load_avg (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  enum intr_level old_level = intr_disable ();
+  int result = thread_mlfqs ? fp_round_nearest ((int64_t) load_avg * 100) : 0;
+  intr_set_level (old_level);
+  return result;
 }
 
 /* Returns 100 times the current thread's recent_cpu value. */
 int
 thread_get_recent_cpu (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  enum intr_level old_level = intr_disable ();
+  int result = thread_mlfqs
+               ? fp_round_nearest ((int64_t) thread_current ()->recent_cpu * 100)
+               : 0;
+  intr_set_level (old_level);
+  return result;
 }
 
 /* Idle thread.  Executes when no other thread is ready to run.
@@ -544,7 +644,7 @@ init_thread (struct thread *t, const char *name, int priority)
   enum intr_level old_level;
 
   ASSERT (t != NULL);
-  ASSERT (PRI_MIN <= priority && priority <= PRI_MAX);
+  ASSERT (thread_mlfqs || (PRI_MIN <= priority && priority <= PRI_MAX));
   ASSERT (name != NULL);
 
   memset (t, 0, sizeof *t);
@@ -562,6 +662,15 @@ init_thread (struct thread *t, const char *name, int priority)
 #endif
 
   old_level = intr_disable ();
+  if (thread_mlfqs)
+    {
+      if (t != initial_thread)
+        {
+          t->nice = thread_current ()->nice;
+          t->recent_cpu = thread_current ()->recent_cpu;
+        }
+      t->priority = mlfqs_priority (t);
+    }
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);
 }
@@ -624,7 +733,7 @@ thread_schedule_tail (struct thread *prev)
   cur->status = THREAD_RUNNING;
 
 #ifndef USERPROG
-  if (thread_prior_aging)
+  if (thread_prior_aging && !thread_mlfqs)
     cur->ready_wait_ticks = 0;
 #endif
 
