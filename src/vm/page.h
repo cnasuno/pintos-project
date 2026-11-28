@@ -16,11 +16,19 @@ enum vm_page_origin
     VM_PAGE_ZERO        /* Initially zero, not necessarily zero now. */
   };
 
+enum vm_page_state
+  {
+    VM_PAGE_NONRESIDENT,
+    VM_PAGE_LOADING,
+    VM_PAGE_RESIDENT
+  };
+
 /* Metadata only: neither frames nor files are owned by this entry. */
 struct supplemental_page
   {
     void *upage;                       /* Immutable, page-aligned key. */
     enum vm_page_origin origin;
+    enum vm_page_state state;
     bool writable;
     struct file *file;                 /* Borrowed; NULL for zero pages. */
     off_t offset;                      /* File offset, or 0 for zero pages. */
@@ -45,5 +53,13 @@ struct supplemental_page *spt_remove (struct supplemental_page_table *,
                                       const void *upage);
 /* Accepts NULL.  Does not close files, unmap pages, or free frames. */
 void spt_destroy (struct supplemental_page_table *);
+
+/* Register initial contents without allocating a frame.  FILE is borrowed. */
+bool vm_register_page (void *upage, bool writable, struct file *file,
+                       off_t offset, size_t read_bytes);
+/* Current owner's page only.  Success returns one pin to the caller;
+   failure retains the registered metadata and releases partial resources.
+   Must be called without filesys_lock. */
+struct frame *vm_claim_page (struct supplemental_page *);
 
 #endif /* vm/page.h */

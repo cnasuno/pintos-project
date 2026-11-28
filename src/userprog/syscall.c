@@ -12,6 +12,12 @@
 #include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#ifdef VM
+#include "filesys/directory.h"
+#include "threads/palloc.h"
+#include "vm/frame.h"
+#include "vm/page.h"
+#endif
 
 static void syscall_handler (struct intr_frame *);
 static bool syscall_arg_count (uint32_t, unsigned *);
@@ -19,6 +25,21 @@ static bool read_syscall_args (const struct intr_frame *, unsigned, uint32_t *);
 static void syscall_abort (void) NO_RETURN;
 static int syscall_read (int, void *, unsigned);
 static int syscall_write (int, const void *, unsigned);
+static bool user_access_valid (const void *, size_t, bool writable);
+#ifdef VM
+enum user_string_result
+  {
+    USER_STRING_INVALID,
+    USER_STRING_OK,
+    USER_STRING_LONG
+  };
+
+static enum user_string_result copy_user_string (const char *, char *, size_t);
+static bool pin_user_chunk (const void *, size_t, bool, struct frame **,
+                            unsigned *);
+static void unpin_user_chunk (struct frame **, unsigned *);
+static int syscall_io (struct file *, void *, unsigned, bool reading);
+#endif
 
 void
 syscall_init (void) 
@@ -32,12 +53,24 @@ user_address_valid (const void *uaddr)
 {
   uint32_t *pd = thread_current ()->pagedir;
 
+#ifdef VM
+  return pd != NULL && spt_lookup (thread_current ()->spt, uaddr) != NULL;
+#else
   return uaddr != NULL && is_user_vaddr (uaddr) && pd != NULL
          && pagedir_get_page (pd, uaddr) != NULL;
+#endif
 }
 
 bool
 user_range_valid (const void *uaddr, size_t size)
+{
+  return user_access_valid (uaddr, size, false);
+}
+
+/* Logical validation does not fault pages in.  Actual VM access also needs
+   claim and pin; a present mapping alone is not a lifetime guarantee. */
+static bool
+user_access_valid (const void *uaddr, size_t size, bool writable)
 {
   uintptr_t start = (uintptr_t) uaddr;
 
@@ -51,6 +84,24 @@ user_range_valid (const void *uaddr, size_t size)
 
       if (!user_address_valid ((const void *) start))
         return false;
+      if (writable)
+        {
+#ifdef VM
+          struct supplemental_page *page;
+
+          page = spt_lookup (thread_current ()->spt, (const void *) start);
+          if (!page->writable)
+            return false;
+          if (page->state == VM_PAGE_RESIDENT
+              && !pagedir_is_writable (thread_current ()->pagedir,
+                                       (const void *) start))
+            return false;
+#else
+          if (!pagedir_is_writable (thread_current ()->pagedir,
+                                    (const void *) start))
+            return false;
+#endif
+        }
       page_bytes = PGSIZE - pg_ofs ((const void *) start);
       if (size <= page_bytes)
         return true;
@@ -63,6 +114,9 @@ user_range_valid (const void *uaddr, size_t size)
 bool
 user_string_valid (const char *ustr)
 {
+#ifdef VM
+  return copy_user_string (ustr, NULL, 0) == USER_STRING_OK;
+#else
   uintptr_t address = (uintptr_t) ustr;
 
   while (user_address_valid ((const void *) address))
@@ -72,6 +126,7 @@ user_string_valid (const char *ustr)
       address++;
     }
   return false;
+#endif
 }
 
 bool
@@ -79,16 +134,194 @@ copy_user_u32 (const void *uaddr, uint32_t *out)
 {
   if (out == NULL || !user_range_valid (uaddr, sizeof *out))
     return false;
+#ifdef VM
+  {
+    struct frame *frames[2];
+    unsigned count;
+
+    if (!pin_user_chunk (uaddr, sizeof *out, false, frames, &count))
+      return false;
+    memcpy (out, uaddr, sizeof *out);
+    unpin_user_chunk (frames, &count);
+  }
+#else
   memcpy (out, uaddr, sizeof *out);
+#endif
   return true;
 }
+
+#ifdef VM
+/* A chunk is at most one page of bytes, hence at most two user pages.
+   Every failure returns with no pins, including failure on its second page. */
+static bool
+pin_user_chunk (const void *uaddr, size_t size, bool writable,
+                struct frame **frames, unsigned *count)
+{
+  uintptr_t address = (uintptr_t) uaddr;
+
+  ASSERT (size > 0 && size <= PGSIZE);
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  *count = 0;
+  if (!user_access_valid (uaddr, size, writable))
+    return false;
+  while (size > 0)
+    {
+      struct supplemental_page *page;
+      struct frame *frame;
+      size_t bytes = PGSIZE - pg_ofs ((const void *) address);
+
+      if (bytes > size)
+        bytes = size;
+      page = spt_lookup (thread_current ()->spt, (const void *) address);
+      frame = vm_claim_page (page);
+      if (frame == NULL)
+        goto fail;
+      ASSERT (*count < 2);
+      frames[(*count)++] = frame;
+      if (writable && !pagedir_is_writable (thread_current ()->pagedir,
+                                           (const void *) address))
+        goto fail;
+      address += bytes;
+      size -= bytes;
+    }
+  return true;
+
+ fail:
+  unpin_user_chunk (frames, count);
+  return false;
+}
+
+static void
+unpin_user_chunk (struct frame **frames, unsigned *count)
+{
+  while (*count > 0)
+    frame_unpin (frames[--*count]);
+}
+
+/* Validate through NUL even after exceeding CAPACITY.  A long valid string
+   gets the syscall's ordinary failure value, not an invalid-pointer exit.
+   DST == NULL requests validation without a length limit. */
+static enum user_string_result
+copy_user_string (const char *ustr, char *dst, size_t capacity)
+{
+  uintptr_t address = (uintptr_t) ustr;
+  size_t copied = 0;
+  bool too_long = false;
+
+  for (;;)
+    {
+      struct frame *frames[2];
+      unsigned count;
+      const char *nul;
+      size_t bytes, saved;
+
+      if (!user_address_valid ((const void *) address))
+        return USER_STRING_INVALID;
+      bytes = PGSIZE - pg_ofs ((const void *) address);
+      if (!pin_user_chunk ((const void *) address, bytes, false, frames, &count))
+        return USER_STRING_INVALID;
+      nul = memchr ((const void *) address, '\0', bytes);
+      if (nul != NULL)
+        bytes = (uintptr_t) nul - address + 1;
+      if (dst != NULL)
+        {
+          saved = capacity - copied;
+          if (saved > bytes)
+            saved = bytes;
+          memcpy (dst + copied, (const void *) address, saved);
+          copied += saved;
+          if (saved < bytes)
+            too_long = true;
+        }
+      unpin_user_chunk (frames, &count);
+      if (nul != NULL)
+        return too_long ? USER_STRING_LONG : USER_STRING_OK;
+      address += bytes;              /* Bounded by the user/kernel boundary. */
+    }
+}
+
+/* The filesystem and device drivers see only a kernel buffer.  User copies
+   run outside their locks through pinned user VAs, updating the user PTE's
+   accessed/dirty bits in hardware.  Scratch memory is not a user frame. */
+static int
+syscall_io (struct file *file, void *buffer, unsigned size, bool reading)
+{
+  uint8_t *scratch = palloc_get_page (0);
+  unsigned total = 0;
+  int result;
+
+  if (scratch == NULL)
+    return -1;
+  while (total < size)
+    {
+      uint8_t *user = (uint8_t *) buffer + total;
+      unsigned chunk = size - total;
+      struct frame *frames[2];
+      unsigned count;
+      int bytes;
+
+      if (chunk > PGSIZE)
+        chunk = PGSIZE;
+      if (!pin_user_chunk (user, chunk, reading, frames, &count))
+        {
+          palloc_free_page (scratch);
+          syscall_abort ();
+        }
+      if (!reading)
+        {
+          memcpy (scratch, user, chunk);
+          unpin_user_chunk (frames, &count);
+        }
+      if (file != NULL)
+        {
+          lock_acquire (&filesys_lock);
+          bytes = reading ? file_read (file, scratch, chunk)
+                          : file_write (file, scratch, chunk);
+          lock_release (&filesys_lock);
+        }
+      else if (reading)
+        {
+          unsigned i;
+
+          for (i = 0; i < chunk; i++)
+            scratch[i] = input_getc ();
+          bytes = chunk;
+        }
+      else
+        {
+          putbuf ((const char *) scratch, chunk);
+          bytes = chunk;
+        }
+      if (reading)
+        {
+          if (bytes > 0)
+            memcpy (user, scratch, bytes);
+          unpin_user_chunk (frames, &count);
+        }
+      if (bytes < 0)
+        {
+          result = total > 0 ? (int) total : bytes;
+          goto done;
+        }
+      total += bytes;
+      if ((unsigned) bytes < chunk)
+        break;                       /* EOF or a partial write. */
+    }
+  result = total;
+ done:
+  palloc_free_page (scratch);
+  return result;
+}
+#endif
 
 static int
 syscall_read (int fd, void *buffer, unsigned size)
 {
   struct file *file = NULL;
+#ifndef VM
   uint8_t *destination = buffer;
   unsigned i;
+#endif
 
   if (fd != STDIN_FILENO)
     {
@@ -99,9 +332,12 @@ syscall_read (int fd, void *buffer, unsigned size)
   if (size == 0)
     return 0;
   //입력 전 매핑 검증
-  if (!user_range_valid (buffer, size))
+  if (!user_access_valid (buffer, size, true))
     syscall_abort ();
 
+#ifdef VM
+  return syscall_io (file, buffer, size, true);
+#else
   if (file != NULL)
     {
       int bytes_read;
@@ -115,6 +351,7 @@ syscall_read (int fd, void *buffer, unsigned size)
   for (i = 0; i < size; i++)
     destination[i] = input_getc ();
   return size;
+#endif
 }
 
 static int
@@ -133,6 +370,9 @@ syscall_write (int fd, const void *buffer, unsigned size)
   if (!user_range_valid (buffer, size))
     syscall_abort ();
 
+#ifdef VM
+  return syscall_io (file, (void *) buffer, size, false);
+#else
   if (file != NULL)
     {
       int bytes_written;
@@ -145,6 +385,7 @@ syscall_write (int fd, const void *buffer, unsigned size)
 
   putbuf (buffer, size);
   return size;
+#endif
 }
 
 
@@ -271,38 +512,111 @@ syscall_handler (struct intr_frame *f)
     case SYS_EXIT:
       process_terminate ((int32_t) args[0]);
     case SYS_EXEC:
+#ifdef VM
+      {
+        char *cmdline = palloc_get_page (0);
+        enum user_string_result copied;
+
+        if (cmdline == NULL)
+          {
+            f->eax = TID_ERROR;
+            return;
+          }
+        copied = copy_user_string ((const char *) args[0], cmdline, PGSIZE);
+        if (copied == USER_STRING_INVALID)
+          {
+            palloc_free_page (cmdline);
+            syscall_abort ();
+          }
+        f->eax = copied == USER_STRING_OK ? process_execute (cmdline)
+                                         : TID_ERROR;
+        palloc_free_page (cmdline);
+      }
+#else
       if (!user_string_valid ((const char *) args[0]))
         syscall_abort ();
       f->eax = process_execute ((const char *) args[0]);
+#endif
       return;
     case SYS_WAIT:
       f->eax = process_wait ((tid_t) args[0]);
       return;
     case SYS_CREATE:
-      if (!user_string_valid ((const char *) args[0]))
-        syscall_abort ();
+      {
+        const char *name = (const char *) args[0];
+#ifdef VM
+        char kernel_name[NAME_MAX + 1];
+        enum user_string_result copied;
 
-      lock_acquire (&filesys_lock);
-      f->eax = args[1] <= INT32_MAX
-               && filesys_create ((const char *) args[0], (off_t) args[1]);
-      lock_release (&filesys_lock);
-      return;
+        copied = copy_user_string (name, kernel_name, sizeof kernel_name);
+        if (copied == USER_STRING_INVALID)
+          syscall_abort ();
+        if (copied == USER_STRING_LONG)
+          {
+            f->eax = false;
+            return;
+          }
+        name = kernel_name;
+#else
+        if (!user_string_valid ((const char *) args[0]))
+          syscall_abort ();
+#endif
+
+        lock_acquire (&filesys_lock);
+        f->eax = args[1] <= INT32_MAX
+                 && filesys_create (name, (off_t) args[1]);
+        lock_release (&filesys_lock);
+        return;
+      }
     case SYS_REMOVE:
-      if (!user_string_valid ((const char *) args[0]))
-        syscall_abort ();
-      lock_acquire (&filesys_lock);
-      f->eax = filesys_remove ((const char *) args[0]);
-      lock_release (&filesys_lock);
-      return;
+      {
+        const char *name = (const char *) args[0];
+#ifdef VM
+        char kernel_name[NAME_MAX + 1];
+        enum user_string_result copied;
+
+        copied = copy_user_string (name, kernel_name, sizeof kernel_name);
+        if (copied == USER_STRING_INVALID)
+          syscall_abort ();
+        if (copied == USER_STRING_LONG)
+          {
+            f->eax = false;
+            return;
+          }
+        name = kernel_name;
+#else
+        if (!user_string_valid ((const char *) args[0]))
+          syscall_abort ();
+#endif
+        lock_acquire (&filesys_lock);
+        f->eax = filesys_remove (name);
+        lock_release (&filesys_lock);
+        return;
+      }
     case SYS_OPEN:
       {
         struct file *file;
         int fd;
+        const char *name = (const char *) args[0];
+#ifdef VM
+        char kernel_name[NAME_MAX + 1];
+        enum user_string_result copied;
 
+        copied = copy_user_string (name, kernel_name, sizeof kernel_name);
+        if (copied == USER_STRING_INVALID)
+          syscall_abort ();
+        if (copied == USER_STRING_LONG)
+          {
+            f->eax = -1;
+            return;
+          }
+        name = kernel_name;
+#else
         if (!user_string_valid ((const char *) args[0]))
           syscall_abort ();
+#endif
         lock_acquire (&filesys_lock);
-        file = filesys_open ((const char *) args[0]);
+        file = filesys_open (name);
         if (file == NULL)
           {
             lock_release (&filesys_lock);

@@ -153,6 +153,7 @@ detach_frame (struct frame *frame)
       && pagedir_get_page (pd, frame->page->upage) == frame->kpage)
     pagedir_clear_page (pd, frame->page->upage);
   frame->page->frame = NULL;
+  frame->page->state = VM_PAGE_NONRESIDENT;
   list_remove (&frame->elem);
 }
 

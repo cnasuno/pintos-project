@@ -4,6 +4,12 @@
 #include "userprog/gdt.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
+#ifdef VM
+#include "threads/vaddr.h"
+#include "userprog/process.h"
+#include "vm/frame.h"
+#include "vm/page.h"
+#endif
 
 /* Number of page faults processed. */
 static long long page_fault_cnt;
@@ -148,6 +154,26 @@ page_fault (struct intr_frame *f)
   write = (f->error_code & PF_W) != 0;
   user = (f->error_code & PF_U) != 0;
 
+#ifdef VM
+  if (user)
+    {
+      struct supplemental_page *page;
+      struct frame *frame;
+
+      /* Kernel user copies preclaim and pin; kernel faults remain bugs. */
+      if (!not_present || fault_addr == NULL || !is_user_vaddr (fault_addr))
+        process_terminate (-1);
+      page = spt_lookup (thread_current ()->spt, fault_addr);
+      if (page == NULL || (write && !page->writable))
+        process_terminate (-1);
+      frame = vm_claim_page (page);
+      if (frame == NULL)
+        process_terminate (-1);
+      frame_unpin (frame);
+      return;                       /* Retry the instruction at unchanged EIP. */
+    }
+#endif
+
   /* To implement virtual memory, delete the rest of the function
      body, and replace it with code that brings in the page to
      which fault_addr refers. */
@@ -158,4 +184,3 @@ page_fault (struct intr_frame *f)
           user ? "user" : "kernel");
   kill (f);
 }
-

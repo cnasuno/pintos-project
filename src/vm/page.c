@@ -1,7 +1,14 @@
 #include "vm/page.h"
 #include <stdint.h>
+#include <string.h>
+#include "filesys/file.h"
 #include "threads/malloc.h"
+#include "threads/synch.h"
+#include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "userprog/pagedir.h"
+#include "userprog/process.h"
+#include "vm/frame.h"
 
 static bool valid_page (const void *);
 static unsigned page_hash (const struct hash_elem *, void *aux);
@@ -79,6 +86,91 @@ spt_destroy (struct supplemental_page_table *spt)
       hash_destroy (&spt->pages, page_destroy);
       free (spt);
     }
+}
+
+bool
+vm_register_page (void *upage, bool writable, struct file *file,
+                  off_t offset, size_t read_bytes)
+{
+  struct thread *owner = thread_current ();
+  struct supplemental_page *page;
+
+  if (!valid_page (upage) || owner->spt == NULL || owner->pagedir == NULL
+      || read_bytes > PGSIZE || offset < 0
+      || (read_bytes > 0 && file == NULL)
+      || pagedir_get_page (owner->pagedir, upage) != NULL)
+    return false;
+  page = malloc (sizeof *page);
+  if (page == NULL)
+    return false;
+  page->upage = upage;
+  page->origin = read_bytes > 0 ? VM_PAGE_EXEC : VM_PAGE_ZERO;
+  page->state = VM_PAGE_NONRESIDENT;
+  page->writable = writable;
+  page->file = read_bytes > 0 ? file : NULL;
+  page->offset = read_bytes > 0 ? offset : 0;
+  page->read_bytes = read_bytes;
+  page->frame = NULL;
+  if (!spt_insert (owner->spt, page))
+    {
+      free (page);
+      return false;
+    }
+  return true;
+}
+
+struct frame *
+vm_claim_page (struct supplemental_page *page)
+{
+  struct thread *owner = thread_current ();
+  struct frame *frame;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  if (page == NULL || owner->spt == NULL || owner->pagedir == NULL
+      || spt_lookup (owner->spt, page->upage) != page)
+    return NULL;
+
+  /* Only the owner changes this state until remote eviction is added. */
+  if (page->state == VM_PAGE_RESIDENT)
+    {
+      frame = frame_pin (page);
+      ASSERT (frame != NULL);
+      ASSERT (pagedir_get_page (owner->pagedir, page->upage) == frame->kpage);
+      return frame;
+    }
+  ASSERT (page->state == VM_PAGE_NONRESIDENT);
+  ASSERT (page->frame == NULL);
+  if (pagedir_get_page (owner->pagedir, page->upage) != NULL)
+    return NULL;                     /* Never replace an unrelated mapping. */
+
+  page->state = VM_PAGE_LOADING;
+  frame = frame_alloc (page, page->origin == VM_PAGE_ZERO);
+  if (frame == NULL)
+    goto fail;
+  if (page->origin == VM_PAGE_EXEC)
+    {
+      off_t bytes;
+
+      lock_acquire (&filesys_lock);
+      bytes = file_read_at (page->file, frame->kpage, page->read_bytes,
+                            page->offset);
+      lock_release (&filesys_lock);
+      if (bytes != (off_t) page->read_bytes)
+        goto fail;
+      memset ((uint8_t *) frame->kpage + page->read_bytes, 0,
+              PGSIZE - page->read_bytes);
+    }
+  if (pagedir_get_page (owner->pagedir, page->upage) != NULL
+      || !pagedir_set_page (owner->pagedir, page->upage, frame->kpage,
+                            page->writable))
+    goto fail;
+  page->state = VM_PAGE_RESIDENT;
+  return frame;                      /* Transfer the allocation pin. */
+
+ fail:
+  frame_free (frame);                /* Consumes the sole pin, if allocated. */
+  page->state = VM_PAGE_NONRESIDENT;
+  return NULL;
 }
 
 static bool
