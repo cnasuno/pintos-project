@@ -62,4 +62,12 @@ bool vm_register_page (void *upage, bool writable, struct file *file,
    Must be called without filesys_lock. */
 struct frame *vm_claim_page (struct supplemental_page *);
 
+/* Pure stack heuristic on the original byte address, before rounding. */
+bool vm_stack_access_valid (const void *uaddr, const void *user_esp);
+/* Existing pages retain their permissions; missing valid stack pages start
+   zeroed.  Success transfers one pin.  Failure removes only a new entry.
+   NULL USER_ESP disables growth.  Must be called without filesys_lock. */
+struct frame *vm_claim_user_page (const void *uaddr, bool writable,
+                                  const void *user_esp);
+
 #endif /* vm/page.h */

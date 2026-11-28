@@ -119,6 +119,7 @@ struct thread
 
 #ifdef VM
     struct supplemental_page_table *spt; /* Owned process metadata. */
+    void *saved_user_esp;              /* Syscall body only; otherwise NULL. */
 #endif
 
     /* Owned by thread.c. */

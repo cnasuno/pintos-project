@@ -27,6 +27,8 @@ static int syscall_read (int, void *, unsigned);
 static int syscall_write (int, const void *, unsigned);
 static bool user_access_valid (const void *, size_t, bool writable);
 #ifdef VM
+static void syscall_dispatch (struct intr_frame *);
+
 enum user_string_result
   {
     USER_STRING_INVALID,
@@ -54,7 +56,14 @@ user_address_valid (const void *uaddr)
   uint32_t *pd = thread_current ()->pagedir;
 
 #ifdef VM
-  return pd != NULL && spt_lookup (thread_current ()->spt, uaddr) != NULL;
+  struct thread *cur = thread_current ();
+
+  if (pd == NULL || cur->spt == NULL || uaddr == NULL || !is_user_vaddr (uaddr))
+    return false;
+  if (spt_lookup (cur->spt, uaddr) != NULL)
+    return true;
+  return vm_stack_access_valid (uaddr, cur->saved_user_esp)
+         && pagedir_get_page (pd, uaddr) == NULL;
 #else
   return uaddr != NULL && is_user_vaddr (uaddr) && pd != NULL
          && pagedir_get_page (pd, uaddr) != NULL;
@@ -90,9 +99,11 @@ user_access_valid (const void *uaddr, size_t size, bool writable)
           struct supplemental_page *page;
 
           page = spt_lookup (thread_current ()->spt, (const void *) start);
-          if (!page->writable)
+          /* A missing entry passed the stack heuristic above and will
+             be created writable only when the chunk is actually used. */
+          if (page != NULL && !page->writable)
             return false;
-          if (page->state == VM_PAGE_RESIDENT
+          if (page != NULL && page->state == VM_PAGE_RESIDENT
               && !pagedir_is_writable (thread_current ()->pagedir,
                                        (const void *) start))
             return false;
@@ -166,14 +177,13 @@ pin_user_chunk (const void *uaddr, size_t size, bool writable,
     return false;
   while (size > 0)
     {
-      struct supplemental_page *page;
       struct frame *frame;
       size_t bytes = PGSIZE - pg_ofs ((const void *) address);
 
       if (bytes > size)
         bytes = size;
-      page = spt_lookup (thread_current ()->spt, (const void *) address);
-      frame = vm_claim_page (page);
+      frame = vm_claim_user_page ((const void *) address, writable,
+                                   thread_current ()->saved_user_esp);
       if (frame == NULL)
         goto fail;
       ASSERT (*count < 2);
@@ -486,8 +496,24 @@ syscall_abort (void)
   process_terminate (-1);
 }
 
+#ifdef VM
+/* Keep every ordinary dispatch return on the same context cleanup path. */
 static void
 syscall_handler (struct intr_frame *f)
+{
+  struct thread *cur = thread_current ();
+
+  ASSERT (cur->saved_user_esp == NULL);
+  syscall_dispatch (f);
+  cur->saved_user_esp = NULL;
+}
+
+static void
+syscall_dispatch (struct intr_frame *f)
+#else
+static void
+syscall_handler (struct intr_frame *f)
+#endif
 {
   uint32_t number;
   uint32_t args[4];
@@ -498,6 +524,11 @@ syscall_handler (struct intr_frame *f)
       || !read_syscall_args (f, argc, args))
     syscall_abort ();
 
+#ifdef VM
+  /* Decode the call frame using existing SPT entries first.  Only the
+     validated syscall body may grow a stack for its user operands. */
+  thread_current ()->saved_user_esp = f->esp;
+#endif
   switch (number)
     {
     case SYS_FIBONACCI:

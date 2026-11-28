@@ -157,16 +157,12 @@ page_fault (struct intr_frame *f)
 #ifdef VM
   if (user)
     {
-      struct supplemental_page *page;
       struct frame *frame;
 
       /* Kernel user copies preclaim and pin; kernel faults remain bugs. */
       if (!not_present || fault_addr == NULL || !is_user_vaddr (fault_addr))
         process_terminate (-1);
-      page = spt_lookup (thread_current ()->spt, fault_addr);
-      if (page == NULL || (write && !page->writable))
-        process_terminate (-1);
-      frame = vm_claim_page (page);
+      frame = vm_claim_user_page (fault_addr, write, f->esp);
       if (frame == NULL)
         process_terminate (-1);
       frame_unpin (frame);

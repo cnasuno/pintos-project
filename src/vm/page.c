@@ -173,6 +173,67 @@ vm_claim_page (struct supplemental_page *page)
   return NULL;
 }
 
+/* Eight MiB is our stack policy, not a course-mandated numeric limit. */
+bool
+vm_stack_access_valid (const void *uaddr, const void *user_esp)
+{
+  uintptr_t address = (uintptr_t) uaddr;
+  uintptr_t esp = (uintptr_t) user_esp;
+  uintptr_t top = (uintptr_t) PHYS_BASE;
+  uintptr_t bottom = top - 8u * 1024 * 1024;
+
+  if (address < bottom || address >= top || esp < bottom || esp > top)
+    return false;
+  /* PUSH/PUSHA may fault before adjusting ESP.  SUB followed by a store
+     above ESP is also valid.  Conditional subtraction cannot underflow. */
+  return address >= esp || esp - address <= 32;
+}
+
+struct frame *
+vm_claim_user_page (const void *uaddr, bool writable, const void *user_esp)
+{
+  struct thread *owner = thread_current ();
+  struct supplemental_page *page;
+  struct frame *frame;
+  bool created = false;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  if (uaddr == NULL || !is_user_vaddr (uaddr)
+      || owner->spt == NULL || owner->pagedir == NULL)
+    return NULL;
+  page = spt_lookup (owner->spt, uaddr);
+  if (page == NULL)
+    {
+      void *upage;
+
+      /* Validate the actual access before rounding to the page key. */
+      if (!vm_stack_access_valid (uaddr, user_esp)
+          || pagedir_get_page (owner->pagedir, uaddr) != NULL)
+        return NULL;
+      upage = pg_round_down (uaddr);
+      if (!vm_register_page (upage, true, NULL, 0, 0))
+        return NULL;
+      page = spt_lookup (owner->spt, upage);
+      ASSERT (page != NULL);
+      created = true;
+    }
+  if (writable && !page->writable)
+    return NULL;
+  frame = vm_claim_page (page);
+  if (frame == NULL && created)
+    {
+      /* Claim already returned partial frames/PTEs.  Existing metadata is
+         never removed, including entries from earlier stack accesses. */
+      ASSERT (page->state == VM_PAGE_NONRESIDENT && page->frame == NULL);
+      struct supplemental_page *removed;
+
+      removed = spt_remove (owner->spt, page->upage);
+      ASSERT (removed == page);
+      free (removed);
+    }
+  return frame;
+}
+
 static bool
 valid_page (const void *upage)
 {
