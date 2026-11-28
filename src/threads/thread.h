@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include "threads/fixed-point.h"
 
+#ifdef VM
+struct supplemental_page_table;
+#endif
+
 /* States in a thread's life cycle. */
 enum thread_status
   {
@@ -111,6 +115,10 @@ struct thread
     struct list open_files;            //소유된 file descriptor 
     int next_fd;                       // Next ordinary fd
     struct file *executable_file;    
+#endif
+
+#ifdef VM
+    struct supplemental_page_table *spt; /* Owned process metadata. */
 #endif
 
     /* Owned by thread.c. */
