@@ -8,6 +8,7 @@
 struct supplemental_page;
 struct supplemental_page_table;
 struct thread;
+struct vm_mapping;
 
 /* The frame module owns KPAGE and this descriptor.  OWNER and PAGE are
    borrowed and must outlive the descriptor. */
@@ -45,6 +46,15 @@ struct frame *frame_pin (struct supplemental_page *page);
 void frame_unpin (struct frame *);
 /* Accepts NULL; otherwise consumes the owner's sole remaining pin. */
 void frame_free (struct frame *);
+/* Close the owner to new claims/evictions and drain reserved I/O.
+   Idempotent; no frames are released yet. */
+void frame_begin_destroy (struct thread *owner);
+/* Block new eviction of MAPPING and drain existing reservations. */
+void frame_begin_unmap (struct vm_mapping *);
+void frame_cancel_unmap (struct vm_mapping *);
+/* MAPPING must be closing and drained.  Does not release the frame;
+   false preserves the PTE/data/dirty state.  No filesys_lock on entry. */
+bool frame_flush_mmap_page (struct supplemental_page *);
 /* OWNER must be current, with all its pins returned before this call. */
 void frame_release_all (struct thread *owner);
 

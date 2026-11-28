@@ -1,5 +1,6 @@
 #include "vm/page.h"
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include "filesys/file.h"
 #include "threads/malloc.h"
@@ -11,6 +12,7 @@
 #include "vm/frame.h"
 
 static bool valid_page (const void *);
+static bool unmap_mapping (struct vm_mapping *, bool exiting);
 static unsigned page_hash (const struct hash_elem *, void *aux);
 static bool page_less (const struct hash_elem *, const struct hash_elem *,
                        void *aux);
@@ -28,6 +30,8 @@ spt_create (void)
       free (spt);
       return NULL;
     }
+  list_init (&spt->mappings);
+  spt->next_mapid = 1;
   spt->destroying = false;
   return spt;
 }
@@ -84,6 +88,7 @@ spt_destroy (struct supplemental_page_table *spt)
 {
   if (spt != NULL)
     {
+      ASSERT (list_empty (&spt->mappings));
       hash_destroy (&spt->pages, page_destroy);
       frame_finish_destroy (spt);
       free (spt);
@@ -115,6 +120,7 @@ vm_register_page (void *upage, bool writable, struct file *file,
   page->offset = read_bytes > 0 ? offset : 0;
   page->read_bytes = read_bytes;
   page->frame = NULL;
+  page->mapping = NULL;
   if (!spt_insert (owner->spt, page))
     {
       free (page);
@@ -142,6 +148,8 @@ vm_claim_page (struct supplemental_page *page)
   if (result == FRAME_CLAIM_ERROR)
     return NULL;
   from_swap = page->swap_slot != SWAP_SLOT_NONE;
+  ASSERT (page->origin != VM_PAGE_MMAP
+          || (!from_swap && !page->private_copy && page->mapping != NULL));
   /* A live private copy must never fall back to its original file/zero. */
   ASSERT (!page->private_copy || from_swap);
   frame = frame_alloc (page, !from_swap && page->origin == VM_PAGE_ZERO);
@@ -149,7 +157,7 @@ vm_claim_page (struct supplemental_page *page)
     goto fail;
   if (from_swap)
     swap_in (page->swap_slot, frame->kpage);
-  else if (page->origin == VM_PAGE_EXEC)
+  else if (page->origin == VM_PAGE_EXEC || page->origin == VM_PAGE_MMAP)
     {
       off_t bytes;
 
@@ -172,6 +180,176 @@ vm_claim_page (struct supplemental_page *page)
  fail:
   frame_finish_claim (page, frame, false);
   return NULL;
+}
+
+/* Publish only after every page is registered.  No user frames exist yet,
+   so owner-only hash operations cannot race with a remote eviction. */
+int
+vm_mmap (struct file *source, void *addr)
+{
+  struct thread *owner = thread_current ();
+  struct supplemental_page_table *spt = owner->spt;
+  struct vm_mapping *mapping;
+  uintptr_t base = (uintptr_t) addr;
+  size_t pages, i, registered = 0;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  if (source == NULL || spt == NULL || owner->pagedir == NULL
+      || spt->destroying || !valid_page (addr) || spt->next_mapid == INT_MAX)
+    return -1;
+  mapping = malloc (sizeof *mapping);
+  if (mapping == NULL)
+    return -1;
+  lock_acquire (&filesys_lock);
+  mapping->file = file_reopen (source);
+  mapping->length = mapping->file != NULL ? file_length (mapping->file) : 0;
+  lock_release (&filesys_lock);
+  if (mapping->file == NULL || mapping->length <= 0)
+    goto fail;
+  pages = (size_t) mapping->length / PGSIZE
+          + (mapping->length % PGSIZE != 0);
+  /* Division first: neither round-up nor base + length can overflow. */
+  if (pages > ((uintptr_t) PHYS_BASE - base) / PGSIZE)
+    goto fail;
+  for (i = 0; i < pages; i++)
+    {
+      void *upage = (void *) (base + i * PGSIZE);
+
+      if (spt_lookup (spt, upage) != NULL
+          || pagedir_get_page (owner->pagedir, upage) != NULL)
+        goto fail;
+    }
+  mapping->id = spt->next_mapid;
+  mapping->base = addr;
+  mapping->closing = false;
+  for (i = 0; i < pages; i++)
+    {
+      void *upage = (void *) (base + i * PGSIZE);
+      size_t remaining = (size_t) mapping->length - i * PGSIZE;
+      size_t bytes = remaining < PGSIZE ? remaining : PGSIZE;
+      struct supplemental_page *page;
+
+      if (!vm_register_page (upage, true, mapping->file,
+                             (off_t) (i * PGSIZE), bytes))
+        goto fail;
+      page = spt_lookup (spt, upage);
+      page->origin = VM_PAGE_MMAP;
+      page->mapping = mapping;
+      registered++;
+    }
+  list_push_back (&spt->mappings, &mapping->elem);
+  spt->next_mapid++;                 /* Guarded above; failed calls use no ID. */
+  return mapping->id;
+
+ fail:
+  while (registered > 0)
+    {
+      struct supplemental_page *page;
+
+      registered--;
+      page = spt_remove (spt, (void *) (base + registered * PGSIZE));
+      ASSERT (page != NULL && page->mapping == mapping);
+      ASSERT (page->frame == NULL && page->swap_slot == SWAP_SLOT_NONE);
+      free (page);
+    }
+  lock_acquire (&filesys_lock);
+  file_close (mapping->file);
+  lock_release (&filesys_lock);
+  free (mapping);
+  return -1;
+}
+
+bool
+vm_munmap (int mapid)
+{
+  struct supplemental_page_table *spt = thread_current ()->spt;
+  struct list_elem *elem;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  if (spt == NULL)
+    return true;
+  for (elem = list_begin (&spt->mappings); elem != list_end (&spt->mappings);
+       elem = list_next (elem))
+    {
+      struct vm_mapping *mapping = list_entry (elem, struct vm_mapping, elem);
+
+      if (mapping->id == mapid)
+        return unmap_mapping (mapping, false);
+    }
+  return true;                      /* Invalid/already unmapped ID: no-op. */
+}
+
+bool
+vm_unmap_all (void)
+{
+  struct supplemental_page_table *spt = thread_current ()->spt;
+  bool success = true;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  if (spt == NULL)
+    return true;
+  ASSERT (spt->destroying);
+  while (!list_empty (&spt->mappings))
+    {
+      struct vm_mapping *mapping;
+
+      mapping = list_entry (list_front (&spt->mappings), struct vm_mapping, elem);
+      if (!unmap_mapping (mapping, true))
+        success = false;
+    }
+  return success;
+}
+
+/* Two passes keep the entire mapping intact on an explicit-unmap error.
+   Successful earlier writes are not a transaction on the file system.
+   Exit cannot retain an address space forever on a permanent I/O error. */
+static bool
+unmap_mapping (struct vm_mapping *mapping, bool exiting)
+{
+  struct supplemental_page_table *spt = thread_current ()->spt;
+  size_t pages = (size_t) mapping->length / PGSIZE
+                 + (mapping->length % PGSIZE != 0);
+  size_t i;
+  bool success = true;
+
+  frame_begin_unmap (mapping);
+  for (i = 0; i < pages; i++)
+    {
+      void *upage = (uint8_t *) mapping->base + i * PGSIZE;
+      struct supplemental_page *page = spt_lookup (spt, upage);
+
+      ASSERT (page != NULL && page->mapping == mapping);
+      if (!frame_flush_mmap_page (page))
+        success = false;
+    }
+  if (!success && !exiting)
+    {
+      frame_cancel_unmap (mapping);
+      return false;
+    }
+  for (i = 0; i < pages; i++)
+    {
+      void *upage = (uint8_t *) mapping->base + i * PGSIZE;
+      struct supplemental_page *page = spt_lookup (spt, upage);
+      struct frame *frame = frame_pin (page);
+      struct supplemental_page *removed;
+
+      /* closing + drained reservations makes resident/nonresident stable.
+         This teardown pin is allowed even while the SPT is destroying. */
+      ASSERT (page != NULL && page->mapping == mapping);
+      ASSERT ((frame != NULL) == (page->state == VM_PAGE_RESIDENT));
+      frame_free (frame);
+      ASSERT (page->frame == NULL && page->swap_slot == SWAP_SLOT_NONE);
+      removed = spt_remove (spt, upage);
+      ASSERT (removed == page);
+      free (page);
+    }
+  list_remove (&mapping->elem);
+  lock_acquire (&filesys_lock);
+  file_close (mapping->file);
+  lock_release (&filesys_lock);
+  free (mapping);
+  return success;
 }
 
 /* Eight MiB is our stack policy, not a course-mandated numeric limit. */

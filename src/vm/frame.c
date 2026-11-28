@@ -2,6 +2,7 @@
 #include <debug.h>
 #include <limits.h>
 #include <string.h>
+#include "filesys/file.h"
 #include "threads/interrupt.h"
 #include "threads/malloc.h"
 #include "threads/palloc.h"
@@ -35,11 +36,13 @@ struct scan_status
     bool pinned;
     bool self_pinned;
     bool needs_swap;
+    bool needs_file;
   };
 
 static void changed (void);
 static struct frame *pin_locked (struct supplemental_page *);
-static struct frame *select_victim (bool, struct scan_status *);
+static struct frame *select_victim (bool, bool, struct scan_status *);
+static bool mmap_writeback (struct supplemental_page *, void *);
 static struct frame *try_new_frame (struct supplemental_page *, bool, bool *);
 static struct frame *recycle_frame (struct supplemental_page *,
                                     struct recycle_status *);
@@ -75,7 +78,8 @@ frame_begin_claim (struct supplemental_page *page, struct frame **out)
   lock_acquire (&frame_lock);
   while (!owner->spt->destroying && page->state == VM_PAGE_EVICTING)
     cond_wait (&frame_changed, &frame_lock);
-  if (owner->spt->destroying)
+  if (owner->spt->destroying
+      || (page->mapping != NULL && page->mapping->closing))
     goto done;
   if (page->state == VM_PAGE_RESIDENT)
     {
@@ -260,7 +264,7 @@ frame_alloc (struct supplemental_page *page, bool zero)
    preempted owner from setting A again between our two clock revolutions.
    No allocation, blocking, or I/O is performed in this section. */
 static struct frame *
-select_victim (bool no_swap, struct scan_status *status)
+select_victim (bool no_swap, bool no_file, struct scan_status *status)
 {
   size_t budget = list_size (&frame_list) * 2;
   uint32_t *active = thread_current ()->pagedir;
@@ -294,7 +298,8 @@ select_victim (bool no_swap, struct scan_status *status)
           if (frame->owner == thread_current ())
             status->self_pinned = true;
         }
-      if (page->state == VM_PAGE_LOADING || frame->owner->spt->destroying)
+      if (page->state == VM_PAGE_LOADING || frame->owner->spt->destroying
+          || (page->mapping != NULL && page->mapping->closing))
         {
           status->busy = true;
           continue;
@@ -314,7 +319,13 @@ select_victim (bool no_swap, struct scan_status *status)
         }
       dirty = pagedir_is_dirty (pd, page->upage)
               || pagedir_is_dirty (active, frame->kpage);
-      if (no_swap && (dirty || page->private_copy))
+      if (no_file && page->origin == VM_PAGE_MMAP && dirty)
+        {
+          status->needs_file = true;
+          continue;
+        }
+      if (no_swap && page->origin != VM_PAGE_MMAP
+          && (dirty || page->private_copy))
         {
           status->needs_swap = true;
           continue;
@@ -333,9 +344,11 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
 {
   bool swap_full = false;
   unsigned full_epoch = 0;
+  size_t file_budget;
 
   memset (result, 0, sizeof *result);
   lock_acquire (&frame_lock);
+  file_budget = list_size (&frame_list);
   for (;;)
     {
       struct scan_status status;
@@ -344,7 +357,7 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
       uint32_t *pd, *active;
       size_t slot;
       unsigned reserved_epoch;
-      bool user_a, user_d, kernel_a, kernel_d, save;
+      bool user_a, user_d, kernel_a, kernel_d, save, mapped, stored;
       enum intr_level old_level;
 
       if (swap_full && full_epoch != resource_epoch)
@@ -353,7 +366,7 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
           lock_release (&frame_lock);
           return NULL;
         }
-      frame = select_victim (swap_full, &status);
+      frame = select_victim (swap_full, file_budget == 0, &status);
       if (frame == NULL)
         {
           /* Busy I/O and teardown have independent producers.  Plain pins
@@ -367,7 +380,8 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
               lock_release (&frame_lock);
               return NULL;
             }
-          result->swap_full = swap_full && status.needs_swap && !status.pinned;
+          result->swap_full = swap_full && status.needs_swap
+                              && !status.pinned && !status.needs_file;
           result->epoch = resource_epoch;
           lock_release (&frame_lock);
           return NULL;             /* Empty table or self-pinned exhaustion. */
@@ -383,9 +397,11 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
       user_d = pagedir_is_dirty (pd, old_page->upage);
       kernel_a = pagedir_is_accessed (active, frame->kpage);
       kernel_d = pagedir_is_dirty (active, frame->kpage);
+      mapped = old_page->origin == VM_PAGE_MMAP;
       save = old_page->private_copy || user_d || kernel_d;
       /* A timer may have run the owner after select_victim returned. */
-      if ((swap_full && save) || user_a || kernel_a)
+      if ((swap_full && save && !mapped)
+          || (mapped && save && file_budget == 0) || user_a || kernel_a)
         {
           pagedir_set_accessed (pd, old_page->upage, false);
           pagedir_set_accessed (active, frame->kpage, false);
@@ -400,12 +416,14 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
       reserved_epoch = resource_epoch;
       lock_release (&frame_lock);
 
-      slot = save ? swap_out (frame->kpage) : SWAP_SLOT_NONE;
+      slot = !mapped && save ? swap_out (frame->kpage) : SWAP_SLOT_NONE;
+      stored = mapped ? (!save || mmap_writeback (old_page, frame->kpage))
+                      : (!save || slot != SWAP_SLOT_NONE);
 
       lock_acquire (&frame_lock);
       ASSERT (old_page->state == VM_PAGE_EVICTING && old_page->frame == frame);
       ASSERT (frame->pin_count == 1);
-      if (save && slot == SWAP_SLOT_NONE)
+      if (!stored)
         {
           bool restored;
 
@@ -431,12 +449,20 @@ recycle_frame (struct supplemental_page *page, struct recycle_status *result)
               lock_release (&frame_lock);
               return NULL;
             }
-          swap_full = true;
-          full_epoch = resource_epoch;
+          if (mapped)
+            {
+              ASSERT (file_budget > 0);
+              file_budget--;        /* Bounded retries, then other backings. */
+            }
+          else
+            {
+              swap_full = true;
+              full_epoch = resource_epoch;
+            }
           continue;                /* Search clean victims before panic. */
         }
       old_page->swap_slot = slot;
-      if (save)
+      if (save && !mapped)
         old_page->private_copy = true;
       old_page->frame = NULL;
       old_page->state = VM_PAGE_NONRESIDENT;
@@ -508,15 +534,13 @@ frame_free (struct frame *frame)
 }
 
 void
-frame_release_all (struct thread *owner)
+frame_begin_destroy (struct thread *owner)
 {
-  struct list detached;
-  struct list_elem *elem, *next;
+  struct list_elem *elem;
   bool busy;
 
   ASSERT (owner == thread_current ());
   ASSERT (!lock_held_by_current_thread (&filesys_lock));
-  list_init (&detached);
   lock_acquire (&frame_lock);
   if (owner->spt != NULL && !owner->spt->destroying)
     {
@@ -538,6 +562,19 @@ frame_release_all (struct thread *owner)
         cond_wait (&frame_changed, &frame_lock);
     }
   while (busy);
+  lock_release (&frame_lock);
+}
+
+void
+frame_release_all (struct thread *owner)
+{
+  struct list detached;
+  struct list_elem *elem, *next;
+
+  frame_begin_destroy (owner);
+  ASSERT (owner->spt == NULL || list_empty (&owner->spt->mappings));
+  list_init (&detached);
+  lock_acquire (&frame_lock);
   for (elem = list_begin (&frame_list); elem != list_end (&frame_list);
        elem = next)
     {
@@ -560,6 +597,134 @@ frame_release_all (struct thread *owner)
       frame = list_entry (list_pop_front (&detached), struct frame, elem);
       destroy_frame (frame);
     }
+}
+
+/* MAPPING stays alive until every entry and its reservation is gone.
+   Only its owner changes the hash/list; the shared closing gate and frame
+   states are protected here, without nesting the filesystem lock. */
+void
+frame_begin_unmap (struct vm_mapping *mapping)
+{
+  struct list_elem *elem;
+  bool busy;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  lock_acquire (&frame_lock);
+  ASSERT (!mapping->closing);
+  mapping->closing = true;
+  do
+    {
+      busy = false;
+      for (elem = list_begin (&frame_list); elem != list_end (&frame_list);
+           elem = list_next (elem))
+        {
+          struct frame *frame = list_entry (elem, struct frame, elem);
+
+          if (frame->page->mapping == mapping)
+            {
+              ASSERT (frame->owner == thread_current ());
+              if (frame->page->state == VM_PAGE_EVICTING)
+                busy = true;
+              else
+                ASSERT (frame->page->state == VM_PAGE_RESIDENT
+                        && frame->pin_count == 0);
+            }
+        }
+      if (busy)
+        cond_wait (&frame_changed, &frame_lock);
+    }
+  while (busy);
+  lock_release (&frame_lock);
+}
+
+void
+frame_cancel_unmap (struct vm_mapping *mapping)
+{
+  lock_acquire (&frame_lock);
+  ASSERT (mapping->closing);
+  mapping->closing = false;
+  changed ();
+  lock_release (&frame_lock);
+}
+
+static bool
+mmap_writeback (struct supplemental_page *page, void *kpage)
+{
+  off_t bytes;
+
+  ASSERT (!lock_held_by_current_thread (&frame_lock));
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  ASSERT (page->origin == VM_PAGE_MMAP && page->mapping != NULL);
+  ASSERT (page->swap_slot == SWAP_SLOT_NONE && !page->private_copy);
+  lock_acquire (&filesys_lock);
+  bytes = file_write_at (page->file, kpage, page->read_bytes, page->offset);
+  lock_release (&filesys_lock);
+  return bytes == (off_t) page->read_bytes;
+}
+
+/* Flush without allocating a frame or releasing any entry.  A two-pass
+   unmap can therefore recover a complete mapping after a short write. */
+bool
+frame_flush_mmap_page (struct supplemental_page *page)
+{
+  struct frame *frame;
+  uint32_t *pd = thread_current ()->pagedir;
+  bool user_a, user_d, kernel_a, kernel_d, success, restored;
+  enum intr_level old_level;
+
+  ASSERT (!lock_held_by_current_thread (&filesys_lock));
+  lock_acquire (&frame_lock);
+  ASSERT (page->origin == VM_PAGE_MMAP && page->mapping->closing);
+  ASSERT (page->swap_slot == SWAP_SLOT_NONE && !page->private_copy);
+  if (page->state == VM_PAGE_NONRESIDENT)
+    {
+      ASSERT (page->frame == NULL);
+      lock_release (&frame_lock);
+      return true;
+    }
+  frame = page->frame;
+  ASSERT (page->state == VM_PAGE_RESIDENT && frame != NULL);
+  ASSERT (frame->owner == thread_current () && frame->pin_count == 0);
+  ASSERT (pagedir_get_page (pd, page->upage) == frame->kpage);
+  old_level = intr_disable ();
+  user_a = pagedir_is_accessed (pd, page->upage);
+  user_d = pagedir_is_dirty (pd, page->upage);
+  kernel_a = pagedir_is_accessed (pd, frame->kpage);
+  kernel_d = pagedir_is_dirty (pd, frame->kpage);
+  if (!user_d && !kernel_d)
+    {
+      intr_set_level (old_level);
+      lock_release (&frame_lock);
+      return true;
+    }
+  page->state = VM_PAGE_EVICTING;
+  frame->pin_count = 1;
+  pagedir_clear_page (pd, page->upage);
+  intr_set_level (old_level);
+  lock_release (&frame_lock);
+
+  success = mmap_writeback (page, frame->kpage);
+
+  lock_acquire (&frame_lock);
+  ASSERT (page->state == VM_PAGE_EVICTING && page->frame == frame);
+  ASSERT (frame->pin_count == 1);
+  old_level = intr_disable ();
+  ASSERT (pagedir_get_page (pd, page->upage) == NULL);
+  restored = pagedir_set_page (pd, page->upage, frame->kpage, page->writable);
+  ASSERT (restored);                /* Original page table still exists. */
+  pagedir_set_accessed (pd, page->upage, user_a);
+  pagedir_set_dirty (pd, page->upage, success ? false : user_d);
+  pagedir_set_accessed (pd, frame->kpage, kernel_a);
+  pagedir_set_dirty (pd, frame->kpage, success ? false : kernel_d);
+  page->state = VM_PAGE_RESIDENT;
+  frame->pin_count = 0;
+  intr_set_level (old_level);
+  if (success)
+    changed ();
+  else
+    cond_broadcast (&frame_changed, &frame_lock);
+  lock_release (&frame_lock);
+  return success;
 }
 
 /* Called after hash destruction has returned every slot, before freeing

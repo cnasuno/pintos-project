@@ -329,7 +329,15 @@ process_exit (void)
   uint32_t *pd;
 
 #ifdef VM
-  /* Drop borrowed file references before closing the executable. */
+  /* Keep pagedir, entries, and reopened files alive through remote I/O.
+     Publish exit completion only after mapping write-back and teardown. */
+  frame_begin_destroy (cur);
+  if (!vm_unmap_all ())
+    {
+      printf ("%s: mmap write-back failed\n", cur->name);
+      if (own != NULL)
+        own->exit_status = -1;
+    }
   frame_release_all (cur);
   spt_destroy (cur->spt);
   cur->spt = NULL;

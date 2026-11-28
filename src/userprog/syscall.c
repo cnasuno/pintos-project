@@ -449,6 +449,12 @@ syscall_arg_count (uint32_t number, unsigned *argc)
     case SYS_FIBONACCI:
       *argc = 1;
       break;
+#ifdef VM
+    case SYS_MUNMAP:
+      *argc = 1;
+      break;
+    case SYS_MMAP:
+#endif
     case SYS_CREATE:
     case SYS_SEEK:
       *argc = 2;
@@ -660,6 +666,16 @@ syscall_handler (struct intr_frame *f)
         f->eax = fd;
         return;
       }
+#ifdef VM
+    case SYS_MMAP:
+      f->eax = vm_mmap (process_fd_lookup ((int32_t) args[0]),
+                        (void *) args[1]);
+      return;
+    case SYS_MUNMAP:
+      if (!vm_munmap ((int32_t) args[0]))
+        syscall_abort ();
+      return;
+#endif
     case SYS_FILESIZE:
       {
         struct file *file = process_fd_lookup ((int32_t) args[0]);
