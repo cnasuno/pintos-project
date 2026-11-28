@@ -21,6 +21,7 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 #ifdef VM
+#include "vm/frame.h"
 #include "vm/page.h"
 #endif
 
@@ -329,6 +330,7 @@ process_exit (void)
 
 #ifdef VM
   /* Drop borrowed file references before closing the executable. */
+  frame_release_all (cur);
   spt_destroy (cur->spt);
   cur->spt = NULL;
 #endif
@@ -480,6 +482,9 @@ load (const char *cmdline, void (**eip) (void), void **esp)
   bool success = false;
   bool filesys_locked = false;
   int i;
+#ifdef VM
+  struct frame *stack_frame = NULL;
+#endif
 
   /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
@@ -588,6 +593,10 @@ load (const char *cmdline, void (**eip) (void), void **esp)
   /* Set up stack. */
   if (!setup_stack (esp))
     goto done;
+#ifdef VM
+  /* setup_stack transfers its initial pin until argument construction ends. */
+  stack_frame = spt_lookup (t->spt, (uint8_t *) PHYS_BASE - PGSIZE)->frame;
+#endif
   if (!setup_arguments (file_name, save_ptr, esp))
     goto done;
 
@@ -599,9 +608,12 @@ load (const char *cmdline, void (**eip) (void), void **esp)
  done:
   /* We arrive here whether the load is successful or not. */
 #ifdef VM
+  if (stack_frame != NULL)
+    frame_unpin (stack_frame);
   if (!success)
     {
       /* FILE is still owned by this loader until it is closed below. */
+      frame_release_all (t);
       spt_destroy (t->spt);
       t->spt = NULL;
     }
@@ -626,8 +638,8 @@ load (const char *cmdline, void (**eip) (void), void **esp)
 
 static bool install_page (void *upage, void *kpage, bool writable);
 #ifdef VM
-static bool install_eager_page (void *upage, void *kpage, bool writable,
-                                struct file *, off_t, size_t read_bytes);
+static struct frame *load_eager_page (void *upage, bool writable,
+                                      struct file *, off_t, size_t read_bytes);
 #endif
 
 /* Checks whether PHDR describes a valid, loadable segment in
@@ -708,6 +720,13 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
       size_t page_read_bytes = read_bytes < PGSIZE ? read_bytes : PGSIZE;
       size_t page_zero_bytes = PGSIZE - page_read_bytes;
 
+#ifdef VM
+      struct frame *frame = load_eager_page (upage, writable, file, ofs,
+                                             page_read_bytes);
+      if (frame == NULL)
+        return false;
+      frame_unpin (frame);
+#else
       /* Get a page of memory. */
       uint8_t *kpage = palloc_get_page (PAL_USER);
       if (kpage == NULL)
@@ -722,16 +741,12 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
       memset (kpage + page_read_bytes, 0, page_zero_bytes);
 
       /* Add the page to the process's address space. */
-#ifdef VM
-      if (!install_eager_page (upage, kpage, writable, file, ofs,
-                               page_read_bytes))
-#else
       if (!install_page (upage, kpage, writable)) 
-#endif
         {
           palloc_free_page (kpage);
           return false; 
         }
+#endif
 
       /* Advance. */
 #ifdef VM
@@ -749,24 +764,29 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
 static bool
 setup_stack (void **esp) 
 {
+#ifdef VM
+  struct frame *frame;
+
+  frame = load_eager_page ((uint8_t *) PHYS_BASE - PGSIZE, true, NULL, 0, 0);
+  if (frame == NULL)
+    return false;
+  *esp = PHYS_BASE;
+  return true;                        /* Keep its pin for setup_arguments. */
+#else
   uint8_t *kpage;
   bool success = false;
 
   kpage = palloc_get_page (PAL_USER | PAL_ZERO);
   if (kpage != NULL) 
     {
-#ifdef VM
-      success = install_eager_page (((uint8_t *) PHYS_BASE) - PGSIZE,
-                                    kpage, true, NULL, 0, 0);
-#else
       success = install_page (((uint8_t *) PHYS_BASE) - PGSIZE, kpage, true);
-#endif
       if (success)
         *esp = PHYS_BASE;
       else
         palloc_free_page (kpage);
     }
   return success;
+#endif
 }
 
 /* setup_stack이 할당한 페이지에 초기 인자 추가
@@ -861,36 +881,50 @@ install_page (void *upage, void *kpage, bool writable)
 }
 
 #ifdef VM
-/* Record an eagerly initialized page, then install its existing mapping.
-   The caller still owns KPAGE on failure; the SPT never frees it. */
-static bool
-install_eager_page (void *upage, void *kpage, bool writable,
-                    struct file *file, off_t offset, size_t read_bytes)
+/* Construct the SPT/frame connection before eager I/O.  Success returns
+   the allocation pin; failure removes only this new entry and frame. */
+static struct frame *
+load_eager_page (void *upage, bool writable, struct file *file,
+                 off_t offset, size_t read_bytes)
 {
   struct supplemental_page_table *spt = thread_current ()->spt;
   struct supplemental_page *page = malloc (sizeof *page);
+  struct frame *frame = NULL;
+  struct supplemental_page *removed;
 
+  ASSERT (read_bytes <= PGSIZE);
   if (page == NULL)
-    return false;
+    return NULL;
   page->upage = upage;
   page->origin = read_bytes > 0 ? VM_PAGE_EXEC : VM_PAGE_ZERO;
   page->writable = writable;
   page->file = read_bytes > 0 ? file : NULL;
   page->offset = read_bytes > 0 ? offset : 0;
   page->read_bytes = read_bytes;
+  page->frame = NULL;
   if (!spt_insert (spt, page))
     {
       free (page);
-      return false;
+      return NULL;
     }
-  if (!install_page (upage, kpage, writable))
+  frame = frame_alloc (page, read_bytes == 0);
+  if (frame == NULL)
+    goto fail;
+  if (read_bytes > 0)
     {
-      struct supplemental_page *removed = spt_remove (spt, upage);
-
-      ASSERT (removed == page);
-      free (removed);
-      return false;
+      if (file_read (file, frame->kpage, read_bytes) != (int) read_bytes)
+        goto fail;
+      memset ((uint8_t *) frame->kpage + read_bytes, 0, PGSIZE - read_bytes);
     }
-  return true;
+  if (!install_page (upage, frame->kpage, writable))
+    goto fail;
+  return frame;
+
+ fail:
+  frame_free (frame);
+  removed = spt_remove (spt, upage);
+  ASSERT (removed == page);
+  free (removed);
+  return NULL;
 }
 #endif

@@ -46,6 +46,7 @@ spt_insert (struct supplemental_page_table *spt,
 {
   if (spt == NULL || page == NULL || !valid_page (page->upage))
     return false;
+  ASSERT (page->frame == NULL);
   return hash_insert (&spt->pages, &page->elem) == NULL;
 }
 
@@ -59,6 +60,13 @@ spt_remove (struct supplemental_page_table *spt, const void *upage)
     return NULL;
   key.upage = (void *) upage;
   found = hash_delete (&spt->pages, &key.elem);
+  if (found != NULL)
+    {
+      struct supplemental_page *page;
+
+      page = hash_entry (found, struct supplemental_page, elem);
+      ASSERT (page->frame == NULL);
+    }
   return found != NULL ? hash_entry (found, struct supplemental_page, elem)
                        : NULL;
 }
@@ -104,5 +112,9 @@ page_less (const struct hash_elem *a, const struct hash_elem *b,
 static void
 page_destroy (struct hash_elem *elem, void *aux UNUSED)
 {
-  free (hash_entry (elem, struct supplemental_page, elem));
+  struct supplemental_page *page;
+
+  page = hash_entry (elem, struct supplemental_page, elem);
+  ASSERT (page->frame == NULL);
+  free (page);
 }
