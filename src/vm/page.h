@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <hash.h>
 #include "filesys/off_t.h"
+#include "vm/swap.h"
 
 struct file;
 struct frame;
@@ -20,16 +21,19 @@ enum vm_page_state
   {
     VM_PAGE_NONRESIDENT,
     VM_PAGE_LOADING,
-    VM_PAGE_RESIDENT
+    VM_PAGE_RESIDENT,
+    VM_PAGE_EVICTING
   };
 
-/* Metadata only: neither frames nor files are owned by this entry. */
+/* Owns metadata and any swap slot; frames and files are borrowed. */
 struct supplemental_page
   {
     void *upage;                       /* Immutable, page-aligned key. */
     enum vm_page_origin origin;
     enum vm_page_state state;
     bool writable;
+    bool private_copy;                 /* Contents must survive re-eviction. */
+    size_t swap_slot;                   /* Owned slot, or SWAP_SLOT_NONE. */
     struct file *file;                 /* Borrowed; NULL for zero pages. */
     off_t offset;                      /* File offset, or 0 for zero pages. */
     size_t read_bytes;                 /* Rest of the page starts as zero. */
@@ -40,6 +44,7 @@ struct supplemental_page
 struct supplemental_page_table
   {
     struct hash pages;
+    bool destroying;                 /* Protected by frame_lock. */
   };
 
 struct supplemental_page_table *spt_create (void);
@@ -48,10 +53,11 @@ struct supplemental_page *spt_lookup (struct supplemental_page_table *,
 /* PAGE must be a newly allocated, unlinked entry.  Only success transfers
    its ownership to SPT. */
 bool spt_insert (struct supplemental_page_table *, struct supplemental_page *);
-/* Release its frame first.  The caller owns the detached metadata. */
+/* Release its frame first.  The caller owns the detached metadata and
+   any swap slot, and must release both. */
 struct supplemental_page *spt_remove (struct supplemental_page_table *,
                                       const void *upage);
-/* Accepts NULL.  Does not close files, unmap pages, or free frames. */
+/* Accepts NULL.  Frees slots/metadata, but not files, PTEs, or frames. */
 void spt_destroy (struct supplemental_page_table *);
 
 /* Register initial contents without allocating a frame.  FILE is borrowed. */

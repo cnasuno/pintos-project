@@ -103,10 +103,8 @@ user_access_valid (const void *uaddr, size_t size, bool writable)
              be created writable only when the chunk is actually used. */
           if (page != NULL && !page->writable)
             return false;
-          if (page != NULL && page->state == VM_PAGE_RESIDENT
-              && !pagedir_is_writable (thread_current ()->pagedir,
-                                       (const void *) start))
-            return false;
+          /* A remote eviction may remove the PTE at any time.  Check
+             actual PTE permissions only after claim has returned a pin. */
 #else
           if (!pagedir_is_writable (thread_current ()->pagedir,
                                     (const void *) start))
