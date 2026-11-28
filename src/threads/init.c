@@ -24,6 +24,7 @@
 #include "threads/thread.h"
 #ifdef VM
 #include "vm/frame.h"
+#include "vm/swap.h"
 #endif
 #ifdef USERPROG
 #include "userprog/process.h"
@@ -131,6 +132,11 @@ main (void)
   ide_init ();
   locate_block_devices ();
   filesys_init (format_filesys);
+#endif
+
+#ifdef VM
+  if (!swap_init ())
+    printf ("swap: unavailable; continuing without swap.\n");
 #endif
 
   printf ("Boot complete.\n");
